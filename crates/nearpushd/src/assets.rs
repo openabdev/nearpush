@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const MANIFEST: &str = include_str!("../assets/manifest.webmanifest");
+/// The service worker that shows Web Push notifications.
+pub const SW_JS: &str = include_str!("../assets/sw.js");
 pub const ICON_180: &[u8] = include_bytes!("../assets/icon-180.png");
 pub const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
 pub const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
@@ -84,7 +86,7 @@ pub const VERSION_PLACEHOLDER: &str = "__NEARPUSH_VERSION__";
 /// too — a hand-kept list is how an asset gets forgotten.
 fn ui_version_parts() -> Vec<&'static [u8]> {
     let mut parts: Vec<&'static [u8]> =
-        vec![INDEX_HTML.as_bytes(), MANIFEST.as_bytes(), ICON_180, ICON_192, ICON_512];
+        vec![INDEX_HTML.as_bytes(), MANIFEST.as_bytes(), SW_JS.as_bytes(), ICON_180, ICON_192, ICON_512];
     parts.extend(BUILTIN_ICONS.iter().map(|(_, bytes)| *bytes));
     parts
 }
@@ -139,13 +141,13 @@ mod tests {
         // An asset missing from the hash lets a viewer keep a stale cached
         // copy after an update (icons are served with max-age=3600).
         let parts = ui_version_parts();
-        for asset in [INDEX_HTML.as_bytes(), MANIFEST.as_bytes(), ICON_180, ICON_192, ICON_512] {
+        for asset in [INDEX_HTML.as_bytes(), MANIFEST.as_bytes(), SW_JS.as_bytes(), ICON_180, ICON_192, ICON_512] {
             assert!(parts.contains(&asset), "standalone asset missing from the ui_version hash");
         }
         for (name, bytes) in BUILTIN_ICONS {
             assert!(parts.contains(bytes), "built-in icon {name} missing from the ui_version hash");
         }
-        assert_eq!(parts.len(), 5 + BUILTIN_ICONS.len());
+        assert_eq!(parts.len(), 6 + BUILTIN_ICONS.len());
     }
 
     #[test]
