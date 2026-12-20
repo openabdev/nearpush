@@ -62,9 +62,10 @@ jobs:
               mode="needs-review"
             fi
           elif [ "${EVENT_ACTION:-}" = "unlabeled" ] && [ "${LABEL_NAME:-}" = "needs-review" ] && [ "${ITEM_STATE:-open}" = "open" ]; then
-            # Removing needs-review is the maintainer release action:
+            # Trust boundary: GitHub requires triage+ permission to remove labels, so any
+            # triage+ actor removing needs-review constitutes maintainer release:
             # - issues: run the same intake flow as insider issues (p2 + Muse Board)
-            # - PRs: add safe-to-review so pr-bot-review.yml picks up non-CONTRIBUTOR authors too
+            # - PRs: add safe-to-review so pr-bot-review.yml accepts non-insider authors (including CONTRIBUTOR)
             if [ "${EVENT_NAME:-}" = "issues" ]; then
               mode="intake"
             elif [ "${EVENT_NAME:-}" = "pull_request_target" ]; then
