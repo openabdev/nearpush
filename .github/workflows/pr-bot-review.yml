@@ -65,20 +65,22 @@ jobs:
               --jq 'select(
                 .state == "open" and
                 .draft == false and
-                (any(.labels[]; .name == "review-limit-reached") | not)
+                (any(.labels[]; .name == "review-limit-reached") | not) and
+                (any(.labels[]; .name == "needs-review") | not)
               ) | {number, sha: .head.sha, labels: [.labels[].name]}' | jq -s '.')
             if [ "$(echo "$PRS" | jq 'length')" -eq 0 ]; then
-              echo "PR #${PR_NUMBER}: not eligible (closed, draft, or review-limit-reached)"
+              echo "PR #${PR_NUMBER}: not eligible (closed, draft, review-limit-reached, or needs-review)"
             fi
           else
             FORCE=0
-            # Collect eligible open PRs (non-draft, no review-limit-reached label)
+            # Collect eligible open PRs (non-draft, no review-limit-reached or needs-review label)
             # Include safe-to-review labeled PRs regardless of author_association
             # Note: --paginate with array jq emits one array per page; stream objects then collect
             PRS=$(gh api --paginate "repos/${{ github.repository }}/pulls?state=open&per_page=100" \
               --jq '.[] | select(
                 .draft == false and
                 (any(.labels[]; .name == "review-limit-reached") | not) and
+                (any(.labels[]; .name == "needs-review") | not) and
                 (
                   (.author_association | IN("OWNER","MEMBER","COLLABORATOR","CONTRIBUTOR")) or
                   any(.labels[]; .name == "safe-to-review")
