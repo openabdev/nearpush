@@ -422,8 +422,8 @@ fn sanitize_label(input: &str, fallback: &str) -> String {
 }
 
 /// Unique card session id scoped by room, epoch, and message id (`room/<room>/e<epoch>#<id>`).
-pub fn session_id(room: &str, epoch: Option<u64>, msg_id: u64) -> String {
-    format!("room/{room}/e{}#{msg_id}", epoch.unwrap_or(0))
+pub fn session_id(room: &str, epoch: u64, msg_id: u64) -> String {
+    format!("room/{room}/e{epoch}#{msg_id}")
 }
 
 /// Formats the privacy-safe one-line summary for a matching Room mention.
@@ -455,7 +455,7 @@ pub fn build_backlink(backlink_base: &str, room: &str, msg_id: u64) -> Result<St
 /// Builds a privacy-safe `your_turn` card payload (no body).
 pub fn build_payload(
     cfg: &OabsbRoomArgs,
-    epoch: Option<u64>,
+    epoch: u64,
     msg: &RoomMessage,
 ) -> Result<Payload, String> {
     let url = match cfg.backlink_base.as_deref().map(str::trim) {
@@ -740,24 +740,32 @@ pub async fn process_page<S: CardSender>(
 ) -> Result<PageOutcome, BridgeError> {
     let mut outcome = PageOutcome::default();
 
-    // Fail closed if the server stops returning epoch after we have already observed one.
-    if state.epoch.is_some() && page.epoch.is_none() {
+    // Fail closed if /fetch omits epoch (never synthesize a fallback e0 session id).
+    let Some(next_epoch) = page.epoch else {
         return Err(BridgeError::Transient(
-            "server response omitted epoch after an epoch was already recorded; state not advanced"
-                .into(),
+            "server response omitted epoch; state not advanced".into(),
+        ));
+    };
+
+    // Fail closed if /fetch omits cursor while mention/from filtering is active.
+    let has_filter = cfg.mention.iter().any(|m| {
+        let t = m.trim();
+        !t.strip_prefix('@').unwrap_or(t).trim().is_empty()
+    }) || cfg.from.iter().any(|f| !f.trim().is_empty());
+    if has_filter && page.cursor.is_none() {
+        return Err(BridgeError::Transient(
+            "server response omitted cursor while filtering is active; state not advanced".into(),
         ));
     }
 
-    let epoch_changed =
-        matches!((state.epoch, page.epoch), (Some(prev), Some(next)) if prev != next);
+    let epoch_changed = matches!(state.epoch, Some(prev) if prev != next_epoch);
     let is_reset = page.reset || epoch_changed;
     let base_cursor = if is_reset { 0 } else { state.cursor };
-    let next_epoch = page.epoch.or(state.epoch);
 
     if is_reset {
         eprintln!(
-            "oabsb-room: room sequence reset (epoch {:?} -> {:?}, cursor {} -> 0)",
-            state.epoch, next_epoch, state.cursor
+            "oabsb-room: room sequence reset (epoch {:?} -> {next_epoch}, cursor {} -> 0)",
+            state.epoch, state.cursor
         );
     }
 
@@ -793,7 +801,7 @@ pub async fn process_page<S: CardSender>(
 
         let next = BridgeState {
             version: STATE_VERSION,
-            epoch: next_epoch,
+            epoch: Some(next_epoch),
             cursor: msg.id,
         };
         next.save_atomic(state_path).map_err(|e| {
@@ -808,10 +816,10 @@ pub async fn process_page<S: CardSender>(
 
     if !cfg.dry_run {
         let scanned = page.cursor.unwrap_or(current_cursor).max(current_cursor);
-        if is_reset || next_epoch != state.epoch || scanned > state.cursor {
+        if is_reset || Some(next_epoch) != state.epoch || scanned > state.cursor {
             let next = BridgeState {
                 version: STATE_VERSION,
-                epoch: next_epoch,
+                epoch: Some(next_epoch),
                 cursor: scanned,
             };
             next.save_atomic(state_path).map_err(|e| {
@@ -1072,9 +1080,9 @@ mod tests {
 
     #[test]
     fn session_id_is_unique_across_rooms_and_epochs() {
-        let r1_e1 = session_id("oab-coord", Some(1), 1);
-        let r2_e1 = session_id("agy-muse", Some(1), 1);
-        let r1_e2 = session_id("oab-coord", Some(2), 1);
+        let r1_e1 = session_id("oab-coord", 1, 1);
+        let r2_e1 = session_id("agy-muse", 1, 1);
+        let r1_e2 = session_id("oab-coord", 2, 1);
         assert_eq!(r1_e1, "room/oab-coord/e1#1");
         assert_eq!(r2_e1, "room/agy-muse/e1#1");
         assert_eq!(r1_e2, "room/oab-coord/e2#1");
@@ -1111,7 +1119,7 @@ mod tests {
         let cfg = sample_cfg();
         let raw = r#"{"id":99,"from":"alice","body":"confidential sk-123456","ts":"2026-12-20T16:00:00Z"}"#;
         let msg: RoomMessage = serde_json::from_str(raw).unwrap();
-        let payload = build_payload(&cfg, Some(3), &msg).unwrap();
+        let payload = build_payload(&cfg, 3, &msg).unwrap();
         assert_eq!(payload.state, Some(AgentState::YourTurn));
         assert_eq!(payload.sender.as_deref(), Some("oabsb-room"));
         assert_eq!(payload.app.as_deref(), Some("OABSB Room"));
@@ -1589,7 +1597,7 @@ mod tests {
         );
         assert_ne!(
             sender.sent[0].session.as_deref(),
-            Some(session_id("oab-coord", Some(1), 1).as_str())
+            Some(session_id("oab-coord", 1, 1).as_str())
         );
         assert_eq!(state.epoch, Some(2));
         assert_eq!(state.cursor, 1);
@@ -1740,5 +1748,75 @@ mod tests {
         assert!(parse_fetch_page("{not valid json").is_err());
         assert!(parse_room_meta("{not valid json").is_err());
         assert_eq!(state.cursor, 10);
+    }
+
+    #[tokio::test]
+    async fn run_once_rejects_missing_cursor_when_filtered() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let cfg = sample_cfg(); // mention = ["pahud"]
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 10,
+        };
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![RoomMessage {
+                id: 11,
+                from: "alice".into(),
+                ts: "".into(),
+            }],
+            latest: Some(11),
+            epoch: Some(1),
+            reset: false,
+            cursor: None,
+        })]);
+        let mut sender = FakeSender {
+            results: VecDeque::new(),
+            sent: vec![],
+        };
+
+        let err = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("omitted cursor"));
+        assert!(sender.sent.is_empty());
+        assert_eq!(state.epoch, Some(1));
+        assert_eq!(state.cursor, 10);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn run_once_rejects_missing_epoch_on_fresh_state() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let mut cfg = sample_cfg();
+        cfg.start_at = StartAt::Beginning;
+        let mut state = BridgeState::default();
+        assert!(state.epoch.is_none());
+
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![RoomMessage {
+                id: 1,
+                from: "alice".into(),
+                ts: "".into(),
+            }],
+            latest: Some(1),
+            epoch: None,
+            reset: false,
+            cursor: Some(1),
+        })]);
+        let mut sender = FakeSender {
+            results: VecDeque::new(),
+            sent: vec![],
+        };
+
+        let err = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("omitted epoch"));
+        assert!(sender.sent.is_empty());
+        assert_eq!(state, BridgeState::default());
+        assert!(!path.exists());
     }
 }
