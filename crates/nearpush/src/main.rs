@@ -333,7 +333,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::OabsbRoom(a) => {
-            oabsb_room::run(&a, &cli.addr, cli.token_file.as_deref())
+            oabsb_room::run(&a, &cli.addr, cli.token_file.as_deref()).await
         }
         Command::Send(a) => {
             let token_file = match cli.token_file {

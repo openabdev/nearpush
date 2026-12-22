@@ -7,8 +7,8 @@ for the away-from-desk pilot in `openabdev/nearpush#19`.
 
 ```mermaid
 flowchart LR
-  R["OABSB Room (tailnet)"] -->|"sbcli poll --mention &lt;owner&gt;"| B["nearpush oabsb-room<br/>(always-on host)"]
-  B -->|"nearpush send<br/>loopback + token"| D["nearpushd<br/>127.0.0.1:8787"]
+  R["OABSB Room (tailnet)"] -->|"GET /chat/&lt;room&gt;/fetch<br/>(epoch, cursor)"| B["nearpush oabsb-room<br/>(always-on host)"]
+  B -->|"in-process send()<br/>loopback + token"| D["nearpushd<br/>127.0.0.1:8787"]
   D -->|"Web Push (APNs)<br/>state-only payload"| I["iPhone Home Screen web app"]
   I -->|"notification mirroring"| W["Apple Watch"]
 ```
@@ -27,45 +27,60 @@ Accurate terminology for the last hop:
 
 - `nearpushd` never connects to the OABSB Room and never holds Room credentials.
 - `/push` stays loopback + bearer token only; tailnet viewers remain read/dismiss only.
-- The bridge is a separate sender process (`--sender oabsb-room`), co-located
+- The bridge is a separate sender process (`sender = "oabsb-room"`), co-located
   with `nearpushd` on an always-on host (for example, `macmini`) so the
   away-from-desk scenario continues working when a laptop sleeps or travels.
-- **Privacy rule**: matching messages are parsed with the `body` field ignored.
-  Cards carry only a one-line summary (`Room mention in <room> from <sender>`)
-  and an optional operator-configured backlink (`--url`). Full Room message
-  bodies, Room secrets, and credentials never enter cards, logs, or Web Push
-  payloads.
+- **No `sbcli` subprocess / no local `inbox.jsonl`**: the bridge calls the
+  read-only `GET /chat/<room>/fetch` HTTP API directly and sends cards
+  in-process through `nearpush`'s `send()` helper. No message bodies are ever
+  written to local disk.
+- **Privacy rule**: matching messages are deserialized with the `body` field
+  omitted. Cards carry only a one-line summary
+  (`Room mention in <room> from <sender>`) and an optional operator-configured
+  backlink (`--url`). Full Room message bodies, Room secrets, and credentials
+  never enter cards, logs, disk, or Web Push payloads.
 - Room secrets are passed via `--secret-file` (never as raw CLI secret values).
-  By default `sbcli` reads `~/.config/openab-sb/<room>.secret` (mode `0600`).
+  By default the bridge reads `~/.config/openab-sb/<room>.secret` (mode `0600`).
 
 ## Configuration
 
 | Flag | Env var | Required | Default | Purpose |
 | --- | --- | --- | --- | --- |
-| `--base` | `SB_BASE` | yes | — | OABSB switchboard base URL |
-| `-r, --room` | `SB_ROOM` | yes | — | Room name (e.g., `oab-coord`, `agy-muse`) |
-| `-s, --session` | `SB_SESSION` | no | `nearpush-bridge` | `sbcli` watermark/inbox session name |
+| `--base` | `SB_BASE` | yes | — | OABSB switchboard base URL (`http://` or `https://`, non-empty host) |
+| `-r, --room` | `SB_ROOM` | yes | — | Room name (`[A-Za-z0-9._-]`) |
 | `--mention` | `OABSB_MENTION` | yes | — | Owner mention target(s), repeatable or comma-separated |
 | `--from` | `OABSB_FROM` | no | — | Optional sender allowlist |
-| `--secret-file` | `SB_SECRET_FILE` | no | `sbcli` default | Path to Room secret file (`~/.config/openab-sb/<room>.secret`) |
-| `--ca-cert` | `SB_CA_CERT` | no | — | Extra PEM CA certificate for `sbcli` |
-| `--backlink-base` | `OABSB_BACKLINK_BASE` | no | — | `http`/`https` base URL for `--url` (supports `{room}` and `{id}`; else `<base>/rooms/<room>#msg-<id>`) |
-| `--state-file` | `OABSB_STATE_FILE` | no | `~/.local/state/nearpush/oabsb-room-<room>.state.json` | Atomic restart-safe dedupe/cursor file (mode `0600`) |
-| `--watermark` | `SB_WATERMARK` | no | `sbcli` default | `sbcli` watermark file path |
-| `--inbox` | `SB_INBOX` | no | `sbcli` default | `sbcli` inbox JSONL file path |
-| `--sbcli-cmd` | `SBCLI_CMD` | no | `sbcli` | Path to `sbcli` binary |
-| `--nearpush-cmd` | `NEARPUSH_CMD` | no | `nearpush` | Path to `nearpush` binary |
-| `--wait` | `OABSB_WAIT` | no | `25` | `sbcli poll --wait` seconds |
-| `--interval` | `OABSB_INTERVAL` | no | `1` | `sbcli poll --interval` seconds |
-| `--limit` | `OABSB_LIMIT` | no | `100` | `sbcli poll --limit` |
-| `--once` | — | no | `false` | Run one `sbcli poll --once` iteration and exit |
-| `--dry-run` | — | no | `false` | Print planned `nearpush send` commands without sending or advancing state |
+| `--secret-file` | `SB_SECRET_FILE` | no | `~/.config/openab-sb/<room>.secret` | Path to Room secret file |
+| `--ca-cert` | `SB_CA_CERT` | no | — | Extra PEM CA certificate |
+| `--backlink-base` | `OABSB_BACKLINK_BASE` | no | — | `http`/`https` base URL for `--url` (supports `{room}` and `{id}`; else `<base>/rooms/<encoded-room>#msg-<id>`) |
+| `--state-file` | `OABSB_STATE_FILE` | no | `~/.local/state/nearpush/oabsb-room-<room>.state.json` | Epoch-aware authoritative cursor file (mode `0600`) |
+| `--wait` | `OABSB_WAIT` | no | `25` | Long-poll wait timeout in seconds (`1..=30`) |
+| `--interval` | `OABSB_INTERVAL` | no | `1` | Sleep seconds between poll requests (`>= 1`) |
+| `--limit` | `OABSB_LIMIT` | no | `100` | Maximum messages per fetch request (`>= 1`) |
+| `--once` | — | no | `false` | Run one fetch iteration and exit |
+| `--dry-run` | — | no | `false` | Print planned cards without sending or advancing the cursor |
 
-Global `nearpush` flags (`--addr`, `--token-file`) are forwarded to `nearpush send`.
+Global `nearpush` flags (`--addr`, `--token-file`) are used by the in-process
+`send()` call.
+
+## Cursor, epoch, and crash durability
+
+- The bridge owns the single authoritative delivery cursor `(epoch, cursor)` in
+  `--state-file`. Because `GET /chat/<room>/fetch` is read-only and stateless,
+  failed sends, malformed responses, backlink errors, and `--dry-run` runs
+  never consume mentions or advance the cursor.
+- When the server signals `reset: true` or the room `epoch` changes, the bridge
+  resets the cursor to `0` so new messages starting from id `1` are delivered.
+- In-memory state is never mutated until `save_atomic()` succeeds.
+- `save_atomic()` writes a sibling temp file with mode `0600` (Unix), calls
+  `sync_all()` on the temp file, atomically `rename()`s it into place, and
+  calls `sync_all()` on the parent directory (Unix).
+- `BridgeState::load()` enforces a 64 KiB max file size and checks the state
+  schema version before accepting persisted state.
 
 ## Running on an always-on host
 
-Example dry-run check (single iteration):
+Dry-run check (single iteration, does not send or advance cursor):
 
 ```sh
 nearpush oabsb-room \
@@ -78,36 +93,67 @@ nearpush oabsb-room \
   --dry-run
 ```
 
-Example long-running invocation co-located with `nearpushd`:
+Long-running invocation co-located with `nearpushd`:
 
 ```sh
 nearpush oabsb-room \
   --base https://p1sb.<tailnet>.ts.net \
   --room oab-coord \
-  --session nearpush-bridge \
   --mention <owner> \
   --secret-file "$HOME/.config/openab-sb/oab-coord.secret" \
   --backlink-base https://<room-ui-host>
 ```
 
-Each matching message emits:
+Each matching message emits a `your_turn` card with:
 
-```sh
-nearpush send \
-  --state your_turn \
-  --sender oabsb-room \
-  --app "OABSB Room" \
-  --session "room#<msg-id>" \
-  --title "Room mention in <room> from <sender>" \
-  --url "<backlink>"
+- `sender`: `oabsb-room`
+- `app`: `OABSB Room`
+- `session`: `room#<msg-id>`
+- `title`: `Room mention in <room> from <sender>`
+- `url`: optional percent-encoded backlink (no `body`)
+
+### Supervisor snippets
+
+**systemd (Linux, user unit `~/.config/systemd/user/nearpush-oabsb-room.service`):**
+
+```ini
+[Unit]
+Description=nearpush oabsb-room mention bridge
+After=network-online.target nearpushd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/nearpush oabsb-room --base https://p1sb.<tailnet>.ts.net --room oab-coord --mention <owner> --secret-file %h/.config/openab-sb/oab-coord.secret
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
 ```
 
-Dedupe and restart safety:
+**launchd (macOS, `~/Library/LaunchAgents/dev.openab.nearpush-oabsb-room.plist`):**
 
-- `sbcli poll` maintains its own server-side cursor via `--watermark`.
-- `nearpush oabsb-room` keeps a bounded set of forwarded Room message ids in
-  `--state-file`, written atomically (sibling temp file + `fsync` + `rename`,
-  mode `0600`), and advances state only after `nearpush send` exits `0`.
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.openab.nearpush-oabsb-room</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/nearpush</string>
+    <string>oabsb-room</string>
+    <string>--base</string><string>https://p1sb.&lt;tailnet&gt;.ts.net</string>
+    <string>--room</string><string>oab-coord</string>
+    <string>--mention</string><string>&lt;owner&gt;</string>
+    <string>--secret-file</string><string>/Users/&lt;user&gt;/.config/openab-sb/oab-coord.secret</string>
+  </array>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+</dict>
+</plist>
+```
 
 ## Away-from-desk pilot checklist (`openabdev/nearpush#19`)
 

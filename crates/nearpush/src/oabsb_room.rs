@@ -1,61 +1,64 @@
-//! `nearpush oabsb-room`: sender bridge from an OABSB Room to `nearpush send`.
+//! `nearpush oabsb-room`: sender bridge from an OABSB Room to `nearpushd`.
 //!
-//! Runs `sbcli poll --mention <owner> --stdout --json` as a child process,
-//! converts matching messages into privacy-safe `your_turn` cards (one-line
-//! summary + optional operator-configured backlink only; message `body` is
-//! discarded), deduplicates by Room message id (`room#<id>`), and persists
-//! cursor/dedupe state atomically across restarts.
+//! Fetches mention-filtered messages directly from the OABSB Room HTTP API
+//! (`GET /chat/<room>/fetch`) with an explicit bridge-owned `(epoch, cursor)`.
+//! Message `body` fields are omitted at deserialization time and never written
+//! to disk, logged, or included in cards or Web Push payloads.
+//!
+//! Delivery uses `nearpush`'s in-process `send()` path (no child processes).
+//! The persisted `(epoch, cursor)` advances only after a send succeeds and
+//! the updated state file is durably saved (temp file + `fsync` + `rename` +
+//! parent directory `fsync` on Unix, mode `0600`).
 //!
 //! Trust model: `nearpushd` never connects to the Room and never holds Room
-//! credentials. Room secrets live in `--secret-file` (defaulting in `sbcli`
-//! to `~/.config/openab-sb/<room>.secret`).
+//! credentials. Room secrets live in `--secret-file` (defaulting to
+//! `~/.config/openab-sb/<room>.secret`).
 
-use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use clap::Args;
+use reqwest::{Certificate, Client, StatusCode};
 use serde::{Deserialize, Serialize};
+
+use crate::{AgentState, Payload};
 
 pub const SENDER_NAME: &str = "oabsb-room";
 pub const APP_NAME: &str = "OABSB Room";
 const MAX_LABEL_CHARS: usize = 48;
-const MAX_SEEN_IDS: usize = 1000;
+const MAX_WAIT_SECS: u64 = 30;
+const MAX_STATE_BYTES: u64 = 64 * 1024;
 const STATE_VERSION: u32 = 1;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Args, Debug, Clone)]
 pub struct OabsbRoomArgs {
-    /// Switchboard base URL (required via --base or SB_BASE).
+    /// Switchboard base URL (http:// or https://; required via --base or SB_BASE).
     #[arg(long, env = "SB_BASE")]
     pub base: String,
 
-    /// OABSB chat room name.
+    /// OABSB chat room name ([A-Za-z0-9._-]).
     #[arg(short = 'r', long, env = "SB_ROOM")]
     pub room: String,
 
-    /// Session name for sbcli watermark/inbox filenames.
-    #[arg(short = 's', long, env = "SB_SESSION", default_value = "nearpush-bridge")]
-    pub session: String,
-
-    /// Mention target(s) passed to `sbcli poll --mention` (repeatable or comma-separated).
+    /// Mention target(s) passed as `mention=` query filters (repeatable or comma-separated).
     #[arg(long, env = "OABSB_MENTION", value_delimiter = ',', required = true)]
     pub mention: Vec<String>,
 
-    /// Optional sender allowlist passed to `sbcli poll --from` (repeatable or comma-separated).
+    /// Optional sender allowlist passed as `from=` query filters (repeatable or comma-separated).
     #[arg(long, env = "OABSB_FROM", value_delimiter = ',')]
     pub from: Vec<String>,
 
-    /// Path to room secret file passed to `sbcli poll --secret-file`.
+    /// Path to room secret file [default: ~/.config/openab-sb/<room>.secret].
     /// Secrets are never accepted as CLI values to avoid exposing them in process args.
     #[arg(long, env = "SB_SECRET_FILE")]
     pub secret_file: Option<PathBuf>,
 
-    /// Extra PEM CA certificate file passed to `sbcli poll --ca-cert`.
+    /// Extra PEM CA certificate file to trust in addition to OS/webpki roots.
     #[arg(long, env = "SB_CA_CERT")]
     pub ca_cert: Option<PathBuf>,
 
@@ -64,44 +67,28 @@ pub struct OabsbRoomArgs {
     #[arg(long, env = "OABSB_BACKLINK_BASE")]
     pub backlink_base: Option<String>,
 
-    /// Path to the `sbcli` executable.
-    #[arg(long, env = "SBCLI_CMD", default_value = "sbcli")]
-    pub sbcli_cmd: String,
-
-    /// Path to the `nearpush` executable invoked to emit cards.
-    #[arg(long, env = "NEARPUSH_CMD", default_value = "nearpush")]
-    pub nearpush_cmd: String,
-
-    /// Persisted dedupe/cursor state file path
+    /// Persisted cursor/epoch state file path
     /// [default: ~/.local/state/nearpush/oabsb-room-<room>.state.json].
     #[arg(long, env = "OABSB_STATE_FILE")]
     pub state_file: Option<PathBuf>,
 
-    /// Optional `sbcli poll --watermark` file path.
-    #[arg(long, env = "SB_WATERMARK")]
-    pub watermark: Option<PathBuf>,
-
-    /// Optional `sbcli poll --inbox` JSONL file path.
-    #[arg(long, env = "SB_INBOX")]
-    pub inbox: Option<PathBuf>,
-
-    /// Long-poll wait timeout in seconds passed to `sbcli poll --wait`.
+    /// Long-poll wait timeout in seconds (1..=30).
     #[arg(long, env = "OABSB_WAIT", default_value_t = 25)]
     pub wait: u64,
 
-    /// Sleep seconds between poll requests passed to `sbcli poll --interval`.
+    /// Sleep seconds between poll requests (must be >= 1).
     #[arg(long, env = "OABSB_INTERVAL", default_value_t = 1)]
     pub interval: u64,
 
-    /// Maximum number of messages per poll request passed to `sbcli poll --limit`.
+    /// Maximum number of messages per poll request (must be >= 1).
     #[arg(long, env = "OABSB_LIMIT", default_value_t = 100)]
     pub limit: usize,
 
-    /// Run a single `sbcli poll --once` iteration and exit.
+    /// Run a single fetch iteration and exit.
     #[arg(long)]
     pub once: bool,
 
-    /// Log planned `nearpush send` actions without sending or advancing state.
+    /// Log planned cards without sending or advancing the persisted cursor.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -109,7 +96,7 @@ pub struct OabsbRoomArgs {
 /// Subset of the `openab-sb` `Message` JSON payload.
 ///
 /// The `body` field is intentionally omitted so message contents are dropped
-/// during deserialization and can never leak into cards, logs, or Web Push.
+/// during deserialization and can never leak into cards, logs, disk, or Web Push.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct RoomMessage {
     pub id: u64,
@@ -118,38 +105,65 @@ pub struct RoomMessage {
     pub ts: String,
 }
 
-/// Restart-safe deduplication and cursor state.
+/// Subset of the `openab-sb` `/chat/<room>/fetch` JSON response.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct FetchPage {
+    pub messages: Vec<RoomMessage>,
+    #[serde(default)]
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub reset: bool,
+    #[serde(default)]
+    pub cursor: Option<u64>,
+}
+
+/// Restart-safe, epoch-aware authoritative delivery cursor.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BridgeState {
     pub version: u32,
-    /// Highest Room message id already forwarded to `nearpush send`.
-    pub last_id: u64,
-    /// Highest message id evicted from `seen_ids` when bounded capacity is hit.
+    /// Room epoch associated with `cursor` (None before the first observed epoch).
     #[serde(default)]
-    pub watermark_floor: u64,
-    /// Recent forwarded message ids (bounded to `MAX_SEEN_IDS`).
-    #[serde(default)]
-    pub seen_ids: BTreeSet<u64>,
+    pub epoch: Option<u64>,
+    /// Highest Room message id confirmed delivered (or scanned with no matching mentions).
+    pub cursor: u64,
 }
 
 impl Default for BridgeState {
     fn default() -> Self {
         Self {
             version: STATE_VERSION,
-            last_id: 0,
-            watermark_floor: 0,
-            seen_ids: BTreeSet::new(),
+            epoch: None,
+            cursor: 0,
         }
     }
 }
 
 impl BridgeState {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let raw = match fs::read_to_string(path) {
-            Ok(s) => s,
+        let file = match File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("cannot read state file {}: {e}", path.display())),
         };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("cannot stat state file {}: {e}", path.display()))?;
+        if meta.len() > MAX_STATE_BYTES {
+            return Err(format!(
+                "state file {} exceeds max size of {MAX_STATE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        let mut raw = String::new();
+        file.take(MAX_STATE_BYTES + 1)
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("cannot read state file {}: {e}", path.display()))?;
+        if raw.len() as u64 > MAX_STATE_BYTES {
+            return Err(format!(
+                "state file {} exceeds max size of {MAX_STATE_BYTES} bytes",
+                path.display()
+            ));
+        }
         let state: Self = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid state file {}: {e}", path.display()))?;
         if state.version != STATE_VERSION {
@@ -162,27 +176,7 @@ impl BridgeState {
         Ok(state)
     }
 
-    pub fn should_skip(&self, id: u64) -> bool {
-        id <= self.watermark_floor || self.seen_ids.contains(&id)
-    }
-
-    pub fn record(&mut self, id: u64) {
-        if id > self.last_id {
-            self.last_id = id;
-        }
-        if id > self.watermark_floor {
-            self.seen_ids.insert(id);
-            while self.seen_ids.len() > MAX_SEEN_IDS {
-                if let Some(evicted) = self.seen_ids.pop_first() {
-                    if evicted > self.watermark_floor {
-                        self.watermark_floor = evicted;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Persist state atomically via sibling temp file + fsync + rename.
+    /// Persist state atomically via sibling temp file + fsync + rename + parent dir fsync (Unix).
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
         let parent = path
             .parent()
@@ -219,7 +213,10 @@ impl BridgeState {
 
         if let Err(e) = write_result {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("cannot write temp state file {}: {e}", tmp_path.display()));
+            return Err(format!(
+                "cannot write temp state file {}: {e}",
+                tmp_path.display()
+            ));
         }
 
         if let Err(e) = fs::rename(&tmp_path, path) {
@@ -229,6 +226,15 @@ impl BridgeState {
                 path.display(),
                 tmp_path.display()
             ));
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = File::open(parent).map_err(|e| {
+                format!("cannot open state dir {} for fsync: {e}", parent.display())
+            })?;
+            dir.sync_all()
+                .map_err(|e| format!("cannot fsync state dir {}: {e}", parent.display()))?;
         }
         Ok(())
     }
@@ -259,6 +265,68 @@ pub fn default_state_file(room: &str) -> Result<PathBuf, String> {
         .join(format!("oabsb-room-{safe_room}.state.json")))
 }
 
+fn default_secret_file(room: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .ok_or("HOME is not set; pass --secret-file")?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("openab-sb")
+        .join(format!("{room}.secret")))
+}
+
+fn load_secret(path: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read room secret file {}: {e}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("room secret file {} is empty", path.display()));
+    }
+    Ok(trimmed)
+}
+
+fn validate_identifier(kind: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('.')
+        || value.contains("..")
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(format!(
+            "invalid {kind} {value:?}: must be non-empty, not start with '.', not contain '..', and use only [A-Za-z0-9._-]"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_http_url(label: &str, url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| format!("{label} must start with http:// or https://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if host.is_empty() {
+        return Err(format!("{label} must include a non-empty host"));
+    }
+    Ok(())
+}
+
+/// RFC 3986 percent-encoding for unreserved characters (`A-Za-z0-9-_.~`).
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn sanitize_label(input: &str, fallback: &str) -> String {
     let cleaned: String = input
         .chars()
@@ -267,167 +335,122 @@ fn sanitize_label(input: &str, fallback: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    if cleaned.is_empty() {
         return fallback.to_string();
     }
-    trimmed.chars().take(MAX_LABEL_CHARS).collect()
+    let mut out = String::new();
+    for (i, ch) in cleaned.chars().enumerate() {
+        if i >= MAX_LABEL_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn session_id(msg_id: u64) -> String {
     format!("room#{msg_id}")
 }
 
-/// Privacy-safe one-line summary. Never includes Room message body text.
+/// Formats the privacy-safe one-line summary for a matching Room mention.
+/// Never includes message body content.
 pub fn format_summary(room: &str, msg: &RoomMessage) -> String {
-    let room_label = sanitize_label(room, "room");
-    let sender_label = sanitize_label(&msg.from, "unknown");
-    format!("Room mention in {room_label} from {sender_label}")
+    let room = sanitize_label(room, "room");
+    let from = sanitize_label(&msg.from, "someone");
+    format!("Room mention in {room} from {from}")
 }
 
-/// Build an operator-configured backlink URL for a Room message id.
-/// Never accepts URLs or fragments from message content.
-pub fn build_backlink(base: &str, room: &str, msg_id: u64) -> Result<String, String> {
-    let trimmed = base.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err("backlink base URL must start with http:// or https://".into());
-    }
-    let url = if trimmed.contains("{room}") || trimmed.contains("{id}") {
-        trimmed
-            .replace("{room}", room)
-            .replace("{id}", &msg_id.to_string())
+/// Builds an optional operator-configured backlink URL.
+/// Rejects non-http(s) URLs and percent-encodes the `room` segment.
+pub fn build_backlink(backlink_base: &str, room: &str, msg_id: u64) -> Result<String, String> {
+    let base = backlink_base.trim();
+    validate_http_url("--backlink-base", base)?;
+    let encoded_room = percent_encode(room);
+    if base.contains("{room}") || base.contains("{id}") {
+        Ok(base
+            .replace("{room}", &encoded_room)
+            .replace("{id}", &msg_id.to_string()))
     } else {
-        format!("{}/rooms/{room}#msg-{msg_id}", trimmed.trim_end_matches('/'))
+        Ok(format!(
+            "{}/rooms/{encoded_room}#msg-{msg_id}",
+            base.trim_end_matches('/')
+        ))
+    }
+}
+
+/// Builds a privacy-safe `your_turn` card payload (no body).
+pub fn build_payload(cfg: &OabsbRoomArgs, msg: &RoomMessage) -> Result<Payload, String> {
+    let url = match cfg.backlink_base.as_deref().map(str::trim) {
+        Some(base) if !base.is_empty() => Some(build_backlink(base, &cfg.room, msg.id)?),
+        _ => None,
     };
-    Ok(url)
+    Ok(Payload {
+        title: format_summary(&cfg.room, msg),
+        body: None,
+        state: Some(AgentState::YourTurn),
+        sender: Some(SENDER_NAME.to_string()),
+        app: Some(APP_NAME.to_string()),
+        session: Some(session_id(msg.id)),
+        url,
+        ..Default::default()
+    })
 }
 
-pub fn build_sbcli_args(cfg: &OabsbRoomArgs) -> Vec<String> {
-    let mut args = vec![
-        "poll".into(),
-        "--base".into(),
-        cfg.base.clone(),
-        "--room".into(),
-        cfg.room.clone(),
-        "--session".into(),
-        cfg.session.clone(),
-        "--wait".into(),
-        cfg.wait.to_string(),
-        "--interval".into(),
-        cfg.interval.to_string(),
-        "--limit".into(),
-        cfg.limit.to_string(),
-        "--stdout".into(),
-        "--json".into(),
-    ];
-    for m in &cfg.mention {
-        let m = m.trim();
-        if !m.is_empty() {
-            args.push("--mention".into());
-            args.push(m.into());
+pub fn build_fetch_url(cfg: &OabsbRoomArgs, after: u64, epoch: Option<u64>) -> String {
+    let mut url = format!(
+        "{}/chat/{}/fetch?after={after}&limit={}&wait={}",
+        cfg.base.trim_end_matches('/'),
+        percent_encode(&cfg.room),
+        cfg.limit,
+        cfg.wait,
+    );
+    if let Some(ep) = epoch {
+        url.push_str(&format!("&epoch={ep}"));
+    }
+    for value in &cfg.from {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            url.push_str("&from=");
+            url.push_str(&percent_encode(trimmed));
         }
     }
-    for f in &cfg.from {
-        let f = f.trim();
-        if !f.is_empty() {
-            args.push("--from".into());
-            args.push(f.into());
+    for value in &cfg.mention {
+        let trimmed = value.trim();
+        let normalized = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+        if !normalized.is_empty() {
+            url.push_str("&mention=");
+            url.push_str(&percent_encode(normalized));
         }
     }
-    if let Some(p) = &cfg.secret_file {
-        args.push("--secret-file".into());
-        args.push(p.to_string_lossy().into_owned());
-    }
-    if let Some(p) = &cfg.ca_cert {
-        args.push("--ca-cert".into());
-        args.push(p.to_string_lossy().into_owned());
-    }
-    if let Some(p) = &cfg.watermark {
-        args.push("--watermark".into());
-        args.push(p.to_string_lossy().into_owned());
-    }
-    if let Some(p) = &cfg.inbox {
-        args.push("--inbox".into());
-        args.push(p.to_string_lossy().into_owned());
-    }
-    if cfg.once {
-        args.push("--once".into());
-    }
-    args
+    url
 }
 
-pub fn build_nearpush_args(
-    cfg: &OabsbRoomArgs,
-    addr: &str,
-    token_file: Option<&Path>,
-    msg: &RoomMessage,
-) -> Result<Vec<String>, String> {
-    let mut args = vec![
-        "--addr".into(),
-        addr.into(),
-    ];
-    if let Some(p) = token_file {
-        args.push("--token-file".into());
-        args.push(p.to_string_lossy().into_owned());
-    }
-    args.extend([
-        "send".into(),
-        "--state".into(),
-        "your_turn".into(),
-        "--sender".into(),
-        SENDER_NAME.into(),
-        "--app".into(),
-        APP_NAME.into(),
-        "--session".into(),
-        session_id(msg.id),
-        "--title".into(),
-        format_summary(&cfg.room, msg),
-    ]);
-    if let Some(base) = cfg.backlink_base.as_deref() {
-        if !base.trim().is_empty() {
-            args.push("--url".into());
-            args.push(build_backlink(base, &cfg.room, msg.id)?);
-        }
-    }
-    Ok(args)
+pub fn parse_fetch_page(raw: &str) -> Result<FetchPage, String> {
+    serde_json::from_str(raw).map_err(|e| format!("invalid /fetch JSON response: {e}"))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum LineAction {
-    Blank,
-    Duplicate(u64),
-    Emit(RoomMessage, Vec<String>),
-}
-
-fn plan_line(
-    cfg: &OabsbRoomArgs,
-    addr: &str,
-    token_file: Option<&Path>,
-    state: &BridgeState,
-    line: &str,
-) -> Result<LineAction, String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(LineAction::Blank);
-    }
-    let msg: RoomMessage =
-        serde_json::from_str(trimmed).map_err(|e| format!("invalid Room JSON line: {e}"))?;
-    if state.should_skip(msg.id) {
-        return Ok(LineAction::Duplicate(msg.id));
-    }
-    let args = build_nearpush_args(cfg, addr, token_file, &msg)?;
-    Ok(LineAction::Emit(msg, args))
-}
-
-fn validate_args(cfg: &OabsbRoomArgs) -> Result<(), String> {
-    if cfg.base.trim().is_empty() {
-        return Err("--base (or SB_BASE) must not be empty".into());
-    }
-    if cfg.room.trim().is_empty() {
-        return Err("--room (or SB_ROOM) must not be empty".into());
-    }
-    if cfg.mention.iter().all(|m| m.trim().is_empty()) {
+pub fn validate_args(cfg: &OabsbRoomArgs) -> Result<(), String> {
+    validate_http_url("--base", &cfg.base)?;
+    validate_identifier("room", cfg.room.trim())?;
+    let has_mention = cfg
+        .mention
+        .iter()
+        .map(|m| m.trim().strip_prefix('@').unwrap_or(m.trim()).trim())
+        .any(|m| !m.is_empty());
+    if !has_mention {
         return Err("at least one non-empty --mention target is required".into());
+    }
+    if cfg.wait == 0 || cfg.wait > MAX_WAIT_SECS {
+        return Err(format!(
+            "--wait must be between 1 and {MAX_WAIT_SECS} seconds"
+        ));
+    }
+    if cfg.interval == 0 {
+        return Err("--interval must be >= 1 second".into());
+    }
+    if cfg.limit == 0 {
+        return Err("--limit must be >= 1".into());
     }
     if let Some(base) = cfg.backlink_base.as_deref() {
         if !base.trim().is_empty() {
@@ -437,116 +460,272 @@ fn validate_args(cfg: &OabsbRoomArgs) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> Result<(), String> {
+/// Source of mention-filtered Room pages (HTTP in production, fake in tests).
+pub trait RoomSource {
+    async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, String>;
+}
+
+/// Destination for sanitized `your_turn` cards (in-process `crate::send` in production).
+pub trait CardSender {
+    async fn send(&mut self, payload: &Payload) -> Result<u64, String>;
+}
+
+struct HttpRoomSource {
+    client: Client,
+    cfg: OabsbRoomArgs,
+    secret: String,
+}
+
+impl RoomSource for HttpRoomSource {
+    async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, String> {
+        let url = build_fetch_url(&self.cfg, after, epoch);
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.secret)
+            .send()
+            .await
+            .map_err(|e| format!("GET /chat/{}/fetch failed: {e}", self.cfg.room))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed reading /fetch response body: {e}"))?;
+        if status == StatusCode::GONE {
+            return Err(format!("room {} was deleted ({status})", self.cfg.room));
+        }
+        if !status.is_success() {
+            return Err(format!("/fetch returned {status}: {text}"));
+        }
+        parse_fetch_page(&text)
+    }
+}
+
+struct InProcessCardSender {
+    addr: String,
+    token: String,
+}
+
+impl CardSender for InProcessCardSender {
+    async fn send(&mut self, payload: &Payload) -> Result<u64, String> {
+        crate::send(&self.addr, &self.token, payload).await
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PageOutcome {
+    pub sent: usize,
+    pub skipped: usize,
+    pub dry_run_printed: usize,
+    pub reset_applied: bool,
+}
+
+/// Processes a single fetched page against the bridge-owned `(epoch, cursor)` state.
+///
+/// Invariants:
+/// - Messages are sorted ascending by `id` before delivery.
+/// - In-memory `state` is never mutated until `save_atomic()` succeeds.
+/// - On send error, backlink error, or persistence error, returns `Err` without
+///   advancing `state` past the undelivered message.
+/// - In `--dry-run`, never sends and never mutates or persists `state`.
+pub async fn process_page<S: CardSender>(
+    cfg: &OabsbRoomArgs,
+    state: &mut BridgeState,
+    state_path: &Path,
+    mut page: FetchPage,
+    sender: &mut S,
+) -> Result<PageOutcome, String> {
+    let mut outcome = PageOutcome::default();
+    let epoch_changed =
+        matches!((state.epoch, page.epoch), (Some(prev), Some(next)) if prev != next);
+    let is_reset = page.reset || epoch_changed;
+    let base_cursor = if is_reset { 0 } else { state.cursor };
+    let next_epoch = page.epoch.or(state.epoch);
+
+    if is_reset {
+        eprintln!(
+            "oabsb-room: room sequence reset (epoch {:?} -> {:?}, cursor {} -> 0)",
+            state.epoch, next_epoch, state.cursor
+        );
+    }
+
+    page.messages.sort_by_key(|m| m.id);
+    let mut current_cursor = base_cursor;
+
+    for msg in &page.messages {
+        if msg.id <= current_cursor {
+            outcome.skipped += 1;
+            continue;
+        }
+        let payload = build_payload(cfg, msg).map_err(|e| {
+            format!(
+                "failed to build card for {}: {e}; state not advanced",
+                session_id(msg.id)
+            )
+        })?;
+        if cfg.dry_run {
+            let url_part = payload
+                .url
+                .as_deref()
+                .map(|u| format!(" url={u}"))
+                .unwrap_or_default();
+            println!(
+                "dry-run: session={} title={:?}{url_part}",
+                session_id(msg.id),
+                payload.title
+            );
+            current_cursor = msg.id;
+            outcome.dry_run_printed += 1;
+            continue;
+        }
+
+        sender.send(&payload).await.map_err(|e| {
+            format!(
+                "send failed for {}: {e}; state not advanced",
+                session_id(msg.id)
+            )
+        })?;
+
+        let next = BridgeState {
+            version: STATE_VERSION,
+            epoch: next_epoch,
+            cursor: msg.id,
+        };
+        next.save_atomic(state_path).map_err(|e| {
+            format!(
+                "sent {} but failed to persist state: {e}; in-memory state unchanged",
+                session_id(msg.id)
+            )
+        })?;
+        *state = next;
+        current_cursor = msg.id;
+        outcome.sent += 1;
+    }
+
+    if !cfg.dry_run {
+        let scanned = page.cursor.unwrap_or(current_cursor).max(current_cursor);
+        if is_reset || next_epoch != state.epoch || scanned > state.cursor {
+            let next = BridgeState {
+                version: STATE_VERSION,
+                epoch: next_epoch,
+                cursor: scanned,
+            };
+            next.save_atomic(state_path).map_err(|e| {
+                format!("failed to persist cursor advance: {e}; in-memory state unchanged")
+            })?;
+            *state = next;
+            if is_reset {
+                outcome.reset_applied = true;
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+/// Executes one fetch-and-deliver cycle using injectable `RoomSource` and `CardSender`.
+pub async fn run_once<R: RoomSource, S: CardSender>(
+    cfg: &OabsbRoomArgs,
+    state: &mut BridgeState,
+    state_path: &Path,
+    source: &mut R,
+    sender: &mut S,
+) -> Result<PageOutcome, String> {
+    let page = source.fetch(state.cursor, state.epoch).await?;
+    process_page(cfg, state, state_path, page, sender).await
+}
+
+fn build_http_client(timeout_secs: u64, ca_cert: Option<&Path>) -> Result<Client, String> {
+    let mut builder = Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if let Some(path) = ca_cert {
+        let pem = fs::read(path)
+            .map_err(|e| format!("failed to read CA cert {}: {e}", path.display()))?;
+        let certs = Certificate::from_pem_bundle(&pem)
+            .map_err(|e| format!("failed to parse PEM CA cert(s) in {}: {e}", path.display()))?;
+        if certs.is_empty() {
+            return Err(format!(
+                "no valid PEM certificates found in {}",
+                path.display()
+            ));
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
+
+pub async fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> Result<(), String> {
     validate_args(cfg)?;
+
+    let secret_path = match &cfg.secret_file {
+        Some(p) => p.clone(),
+        None => default_secret_file(&cfg.room)?,
+    };
+    let secret = load_secret(&secret_path)?;
+
     let state_path = match &cfg.state_file {
         Some(p) => p.clone(),
         None => default_state_file(&cfg.room)?,
     };
     let mut state = BridgeState::load(&state_path)?;
 
-    let sbcli_args = build_sbcli_args(cfg);
-    let mut child = Command::new(&cfg.sbcli_cmd)
-        .args(&sbcli_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("failed to start {}: {e}", cfg.sbcli_cmd))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("failed to capture sbcli stdout")?;
-    let reader = BufReader::new(stdout);
-
-    for line_res in reader.lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("oabsb-room: error reading sbcli output: {e}");
-                break;
-            }
+    let token = if cfg.dry_run {
+        String::new()
+    } else {
+        let tf = match token_file {
+            Some(p) => p.to_path_buf(),
+            None => crate::default_token_file()?,
         };
-        match plan_line(cfg, addr, token_file, &state, &line) {
-            Ok(LineAction::Blank) => {}
-            Ok(LineAction::Duplicate(id)) => {
-                eprintln!("oabsb-room: skip duplicate {}", session_id(id));
-            }
-            Ok(LineAction::Emit(msg, args)) => {
-                if cfg.dry_run {
-                    println!(
-                        "dry-run: {} {}",
-                        cfg.nearpush_cmd,
-                        args.join(" ")
-                    );
-                    continue;
-                }
-                let status = Command::new(&cfg.nearpush_cmd)
-                    .args(&args)
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .status();
-                match status {
-                    Ok(s) if s.success() => {
-                        state.record(msg.id);
-                        if let Err(e) = state.save_atomic(&state_path) {
-                            eprintln!(
-                                "oabsb-room: sent {} but failed to persist state: {e}",
-                                session_id(msg.id)
-                            );
-                        }
-                    }
-                    Ok(s) => {
-                        eprintln!(
-                            "oabsb-room: {} send failed for {} (exit {s}); state not advanced",
-                            cfg.nearpush_cmd,
-                            session_id(msg.id)
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "oabsb-room: failed to run {} for {}: {e}; state not advanced",
-                            cfg.nearpush_cmd,
-                            session_id(msg.id)
-                        );
-                    }
-                }
-            }
+        crate::read_token(&tf)?
+    };
+
+    let client = build_http_client(cfg.wait.saturating_add(15), cfg.ca_cert.as_deref())?;
+    let mut source = HttpRoomSource {
+        client,
+        cfg: cfg.clone(),
+        secret,
+    };
+    let mut sender = InProcessCardSender {
+        addr: addr.to_string(),
+        token,
+    };
+
+    loop {
+        match run_once(cfg, &mut state, &state_path, &mut source, &mut sender).await {
+            Ok(_) => {}
             Err(e) => {
-                eprintln!("oabsb-room: skipping malformed line ({e})");
+                if cfg.once {
+                    return Err(e);
+                }
+                eprintln!("oabsb-room: {e}");
             }
         }
+        if cfg.once {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(cfg.interval));
     }
-
-    let exit = child
-        .wait()
-        .map_err(|e| format!("failed waiting for {}: {e}", cfg.sbcli_cmd))?;
-    if !exit.success() {
-        return Err(format!("{} exited with status {exit}", cfg.sbcli_cmd));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use tempfile::tempdir;
 
     fn sample_cfg() -> OabsbRoomArgs {
         OabsbRoomArgs {
             base: "https://p1sb.tailnet.ts.net".into(),
             room: "oab-coord".into(),
-            session: "nearpush-bridge".into(),
             mention: vec!["pahud".into()],
             from: vec![],
             secret_file: Some(PathBuf::from("/tmp/oab-coord.secret")),
             ca_cert: None,
             backlink_base: Some("https://room.example.ts.net".into()),
-            sbcli_cmd: "sbcli".into(),
-            nearpush_cmd: "nearpush".into(),
             state_file: None,
-            watermark: None,
-            inbox: None,
             wait: 25,
             interval: 1,
             limit: 100,
@@ -555,126 +734,159 @@ mod tests {
         }
     }
 
+    struct FakeSource {
+        pages: VecDeque<Result<FetchPage, String>>,
+        calls: Vec<(u64, Option<u64>)>,
+    }
+
+    impl RoomSource for FakeSource {
+        async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, String> {
+            self.calls.push((after, epoch));
+            self.pages.pop_front().expect("unexpected extra fetch call")
+        }
+    }
+
+    struct FakeSender {
+        results: VecDeque<Result<u64, String>>,
+        sent: Vec<Payload>,
+    }
+
+    impl CardSender for FakeSender {
+        async fn send(&mut self, payload: &Payload) -> Result<u64, String> {
+            self.sent.push(Payload {
+                title: payload.title.clone(),
+                body: payload.body.clone(),
+                state: payload.state,
+                sender: payload.sender.clone(),
+                app: payload.app.clone(),
+                session: payload.session.clone(),
+                url: payload.url.clone(),
+                ..Default::default()
+            });
+            self.results.pop_front().unwrap_or(Ok(1))
+        }
+    }
+
     #[test]
     fn format_summary_strips_body_and_sanitizes_fields() {
         let raw = r#"{"id":42,"from":"ttmuse\n\t@owner","type":"question","body":"SUPER_SECRET_TOKEN_XYZ full private message body","ts":"2026-12-20T16:00:00Z"}"#;
         let msg: RoomMessage = serde_json::from_str(raw).unwrap();
-        let summary = format_summary("oab-coord", &msg);
-        assert_eq!(summary, "Room mention in oab-coord from ttmuse @owner");
+        let summary = format_summary("oab-coord\r\nroom", &msg);
+        assert_eq!(summary, "Room mention in oab-coord room from ttmuse @owner");
         assert!(!summary.contains("SUPER_SECRET_TOKEN_XYZ"));
-        assert!(!summary.contains("private message"));
-        assert!(!summary.contains('\n'));
+        assert!(!summary.contains("private message body"));
     }
 
     #[test]
-    fn build_nearpush_args_sets_required_flags_and_excludes_body() {
+    fn build_payload_sets_required_fields_and_excludes_body() {
         let cfg = sample_cfg();
-        let raw = r#"{"id":99,"from":"alice","body":"confidential body sk-123456","ts":"2026-12-20T16:00:00Z"}"#;
+        let raw = r#"{"id":99,"from":"alice","body":"confidential sk-123456","ts":"2026-12-20T16:00:00Z"}"#;
         let msg: RoomMessage = serde_json::from_str(raw).unwrap();
-        let args = build_nearpush_args(&cfg, "http://127.0.0.1:8787", Some(Path::new("/tok")), &msg).unwrap();
-
+        let payload = build_payload(&cfg, &msg).unwrap();
+        assert_eq!(payload.state, Some(AgentState::YourTurn));
+        assert_eq!(payload.sender.as_deref(), Some("oabsb-room"));
+        assert_eq!(payload.app.as_deref(), Some("OABSB Room"));
+        assert_eq!(payload.session.as_deref(), Some("room#99"));
+        assert_eq!(payload.title, "Room mention in oab-coord from alice");
         assert_eq!(
-            args,
-            vec![
-                "--addr",
-                "http://127.0.0.1:8787",
-                "--token-file",
-                "/tok",
-                "send",
-                "--state",
-                "your_turn",
-                "--sender",
-                "oabsb-room",
-                "--app",
-                "OABSB Room",
-                "--session",
-                "room#99",
-                "--title",
-                "Room mention in oab-coord from alice",
-                "--url",
-                "https://room.example.ts.net/rooms/oab-coord#msg-99",
-            ]
+            payload.url.as_deref(),
+            Some("https://room.example.ts.net/rooms/oab-coord#msg-99")
         );
-        assert!(!args.iter().any(|a| a == "--body"));
-        assert!(!args.iter().any(|a| a.contains("confidential")));
-        assert!(!args.iter().any(|a| a.contains("sk-123456")));
+        assert!(payload.body.is_none());
     }
 
     #[test]
-    fn build_backlink_supports_templates_and_rejects_non_http() {
+    fn build_backlink_percent_encodes_room_and_rejects_non_http() {
         assert_eq!(
             build_backlink("https://room.ts.net/", "agy-muse", 7).unwrap(),
             "https://room.ts.net/rooms/agy-muse#msg-7"
         );
         assert_eq!(
-            build_backlink("https://room.ts.net/r/{room}?m={id}", "agy-muse", 7).unwrap(),
-            "https://room.ts.net/r/agy-muse?m=7"
+            build_backlink("https://room.ts.net/", "a/b?c#d eé", 7).unwrap(),
+            "https://room.ts.net/rooms/a%2Fb%3Fc%23d%20e%C3%A9#msg-7"
+        );
+        assert_eq!(
+            build_backlink("https://room.ts.net/r/{room}?m={id}", "x/y z", 7).unwrap(),
+            "https://room.ts.net/r/x%2Fy%20z?m=7"
         );
         assert!(build_backlink("javascript:alert(1)", "agy-muse", 7).is_err());
+        assert!(build_backlink("https://", "agy-muse", 7).is_err());
     }
 
     #[test]
-    fn build_sbcli_args_includes_mention_json_and_secret_file() {
+    fn build_fetch_url_encodes_params_and_strips_at_prefix() {
         let mut cfg = sample_cfg();
-        cfg.from = vec!["ttmuse".into()];
-        cfg.once = true;
-        let args = build_sbcli_args(&cfg);
-        assert!(args.starts_with(&["poll".into()]));
-        for pair in [
-            ("--base", "https://p1sb.tailnet.ts.net"),
-            ("--room", "oab-coord"),
-            ("--session", "nearpush-bridge"),
-            ("--mention", "pahud"),
-            ("--from", "ttmuse"),
-            ("--secret-file", "/tmp/oab-coord.secret"),
-        ] {
-            let pos = args.iter().position(|a| a == pair.0).expect(pair.0);
-            assert_eq!(args[pos + 1], pair.1);
-        }
-        assert!(args.contains(&"--stdout".into()));
-        assert!(args.contains(&"--json".into()));
-        assert!(args.contains(&"--once".into()));
-        assert!(!args.contains(&"--secret".into()));
+        cfg.base = "https://p1sb.tailnet.ts.net/".into();
+        cfg.limit = 50;
+        cfg.from = vec!["tt muse".into()];
+        cfg.mention = vec!["@pahud".into(), " ".into()];
+        let url = build_fetch_url(&cfg, 42, Some(3));
+        assert_eq!(
+            url,
+            "https://p1sb.tailnet.ts.net/chat/oab-coord/fetch?after=42&limit=50&wait=25&epoch=3&from=tt%20muse&mention=pahud"
+        );
     }
 
     #[test]
-    fn dedupe_skips_seen_and_pruned_ids() {
-        let mut state = BridgeState::default();
-        assert!(!state.should_skip(1));
-        state.record(10);
-        assert!(state.should_skip(10));
-        assert!(!state.should_skip(9));
-        assert!(!state.should_skip(11));
+    fn validate_args_checks_url_and_numeric_knobs() {
+        assert!(validate_args(&sample_cfg()).is_ok());
 
-        for id in 11..=(11 + MAX_SEEN_IDS as u64 + 5) {
-            state.record(id);
-        }
-        assert!(state.seen_ids.len() <= MAX_SEEN_IDS);
-        assert!(state.watermark_floor >= 10);
-        assert!(state.should_skip(10));
-        assert!(state.should_skip(state.watermark_floor));
-        assert!(!state.should_skip(state.last_id + 1));
+        let mut bad = sample_cfg();
+        bad.wait = 0;
+        assert!(validate_args(&bad).is_err());
+
+        let mut bad = sample_cfg();
+        bad.wait = 31;
+        assert!(validate_args(&bad).is_err());
+
+        let mut bad = sample_cfg();
+        bad.interval = 0;
+        assert!(validate_args(&bad).is_err());
+
+        let mut bad = sample_cfg();
+        bad.limit = 0;
+        assert!(validate_args(&bad).is_err());
+
+        let mut bad = sample_cfg();
+        bad.base = "ftp://p1sb.tailnet.ts.net".into();
+        assert!(validate_args(&bad).is_err());
+
+        let mut bad = sample_cfg();
+        bad.base = "https://".into();
+        assert!(validate_args(&bad).is_err());
+
+        let mut bad = sample_cfg();
+        bad.room = "../evil".into();
+        assert!(validate_args(&bad).is_err());
+
+        let mut bad = sample_cfg();
+        bad.mention = vec![" @ ".into()];
+        assert!(validate_args(&bad).is_err());
     }
 
     #[test]
-    fn cursor_state_persists_atomically_across_reload() {
+    fn state_load_validates_version_and_size_and_persists_atomically() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("state/oabsb-room.state.json");
 
-        let empty = BridgeState::load(&path).unwrap();
-        assert_eq!(empty, BridgeState::default());
+        assert_eq!(BridgeState::load(&path).unwrap(), BridgeState::default());
 
-        let mut state = BridgeState::default();
-        state.record(101);
-        state.record(105);
+        let state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(7),
+            cursor: 105,
+        };
         state.save_atomic(&path).unwrap();
 
         let reloaded = BridgeState::load(&path).unwrap();
-        assert_eq!(reloaded.last_id, 105);
-        assert!(reloaded.should_skip(101));
-        assert!(reloaded.should_skip(105));
-        assert!(!reloaded.should_skip(106));
         assert_eq!(reloaded, state);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         // No leftover temp files.
         let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
@@ -682,34 +894,275 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["oabsb-room.state.json"]);
+
+        // Unsupported version rejected.
+        fs::write(&path, r#"{"version":99,"epoch":1,"cursor":1}"#).unwrap();
+        assert!(BridgeState::load(&path).is_err());
+
+        // Oversized file rejected.
+        fs::write(&path, "x".repeat(MAX_STATE_BYTES as usize + 1)).unwrap();
+        assert!(BridgeState::load(&path).is_err());
     }
 
-    #[test]
-    fn plan_line_dedupes_and_ignores_body() {
+    #[tokio::test]
+    async fn run_once_send_failure_retries_and_advances_only_on_success() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
         let cfg = sample_cfg();
-        let mut state = BridgeState::default();
-        state.record(50);
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 10,
+        };
 
-        let dup = r#"{"id":50,"from":"bob","body":"secret","ts":"2026-12-20T16:00:00Z"}"#;
-        assert_eq!(
-            plan_line(&cfg, "http://127.0.0.1:8787", None, &state, dup).unwrap(),
-            LineAction::Duplicate(50)
-        );
+        let msg = RoomMessage {
+            id: 11,
+            from: "ttmuse".into(),
+            ts: "2026-12-22T00:00:00Z".into(),
+        };
+        let mut source = FakeSource {
+            pages: VecDeque::from([
+                Ok(FetchPage {
+                    messages: vec![msg.clone()],
+                    epoch: Some(1),
+                    reset: false,
+                    cursor: Some(15),
+                }),
+                Ok(FetchPage {
+                    messages: vec![msg],
+                    epoch: Some(1),
+                    reset: false,
+                    cursor: Some(15),
+                }),
+            ]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::from([Err("nearpushd down".into()), Ok(42)]),
+            sent: vec![],
+        };
 
-        let fresh = r#"{"id":51,"from":"bob","body":"SECRET_BODY_DO_NOT_LEAK","ts":"2026-12-20T16:01:00Z"}"#;
-        match plan_line(&cfg, "http://127.0.0.1:8787", None, &state, fresh).unwrap() {
-            LineAction::Emit(msg, args) => {
-                assert_eq!(msg.id, 51);
-                assert!(args.contains(&"room#51".into()));
-                assert!(args.contains(&"your_turn".into()));
-                assert!(args.contains(&"oabsb-room".into()));
-                assert!(!args.iter().any(|a| a.contains("SECRET_BODY_DO_NOT_LEAK")));
-            }
-            other => panic!("expected Emit, got {other:?}"),
-        }
-        assert_eq!(
-            plan_line(&cfg, "http://127.0.0.1:8787", None, &state, "   ").unwrap(),
-            LineAction::Blank
+        // First attempt fails -> cursor MUST NOT advance to 11 or 15.
+        let err = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+            .await
+            .unwrap_err();
+        assert!(err.contains("state not advanced"));
+        assert_eq!(state.cursor, 10);
+        assert_eq!(BridgeState::load(&path).unwrap().cursor, 0);
+
+        // Second attempt fetches from cursor 10 again, succeeds, and advances to 15.
+        let ok = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert_eq!(ok.sent, 1);
+        assert_eq!(source.calls, vec![(10, Some(1)), (10, Some(1))]);
+        assert_eq!(sender.sent.len(), 2);
+        assert_eq!(state.cursor, 15);
+        assert_eq!(BridgeState::load(&path).unwrap().cursor, 15);
+    }
+
+    #[tokio::test]
+    async fn run_once_delivers_unseen_lower_id_when_page_is_unsorted() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let cfg = sample_cfg();
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 5,
+        };
+
+        let mut source = FakeSource {
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![
+                    RoomMessage {
+                        id: 12,
+                        from: "b".into(),
+                        ts: "".into(),
+                    },
+                    RoomMessage {
+                        id: 10,
+                        from: "a".into(),
+                        ts: "".into(),
+                    },
+                ],
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(12),
+            })]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::from([Err("transient".into())]),
+            sent: vec![],
+        };
+
+        // id=10 is attempted before id=12, fails, so cursor stays at 5 (neither dropped).
+        assert!(
+            run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+                .await
+                .is_err()
         );
+        assert_eq!(sender.sent.len(), 1);
+        assert_eq!(sender.sent[0].session.as_deref(), Some("room#10"));
+        assert_eq!(state.cursor, 5);
+    }
+
+    #[tokio::test]
+    async fn run_once_epoch_change_resets_cursor_and_delivers_id_one() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let cfg = sample_cfg();
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 50,
+        };
+
+        let mut source = FakeSource {
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 1,
+                    from: "alice".into(),
+                    ts: "".into(),
+                }],
+                epoch: Some(2),
+                reset: false,
+                cursor: Some(1),
+            })]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::from([Ok(100)]),
+            sent: vec![],
+        };
+
+        let out = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert_eq!(out.sent, 1);
+        assert!(out.reset_applied);
+        assert_eq!(sender.sent[0].session.as_deref(), Some("room#1"));
+        assert_eq!(state.epoch, Some(2));
+        assert_eq!(state.cursor, 1);
+        assert_eq!(BridgeState::load(&path).unwrap(), state);
+    }
+
+    #[tokio::test]
+    async fn run_once_persistence_failure_does_not_poison_memory_state() {
+        let dir = tempdir().unwrap();
+        // Point state_path at an existing directory so rename fails.
+        let bad_path = dir.path().join("is_a_dir");
+        fs::create_dir(&bad_path).unwrap();
+
+        let cfg = sample_cfg();
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 10,
+        };
+        let mut source = FakeSource {
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 11,
+                    from: "alice".into(),
+                    ts: "".into(),
+                }],
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(11),
+            })]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::from([Ok(1)]),
+            sent: vec![],
+        };
+
+        let err = run_once(&cfg, &mut state, &bad_path, &mut source, &mut sender)
+            .await
+            .unwrap_err();
+        assert!(err.contains("in-memory state unchanged"));
+        assert_eq!(state.cursor, 10);
+        assert_eq!(state.epoch, Some(1));
+    }
+
+    #[tokio::test]
+    async fn run_once_dry_run_does_not_send_or_advance_cursor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let mut cfg = sample_cfg();
+        cfg.dry_run = true;
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 10,
+        };
+        let mut source = FakeSource {
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 11,
+                    from: "alice".into(),
+                    ts: "".into(),
+                }],
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(20),
+            })]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::new(),
+            sent: vec![],
+        };
+
+        let out = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert_eq!(out.dry_run_printed, 1);
+        assert_eq!(out.sent, 0);
+        assert!(sender.sent.is_empty());
+        assert_eq!(state.cursor, 10);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn run_once_backlink_error_and_malformed_json_do_not_advance_cursor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let mut cfg = sample_cfg();
+        cfg.backlink_base = Some("javascript:alert(1)".into());
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 10,
+        };
+        let mut source = FakeSource {
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 11,
+                    from: "alice".into(),
+                    ts: "".into(),
+                }],
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(11),
+            })]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::new(),
+            sent: vec![],
+        };
+
+        let err = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+            .await
+            .unwrap_err();
+        assert!(err.contains("state not advanced"));
+        assert!(sender.sent.is_empty());
+        assert_eq!(state.cursor, 10);
+
+        assert!(parse_fetch_page("{not valid json").is_err());
+        assert_eq!(state.cursor, 10);
     }
 }
