@@ -38,7 +38,7 @@ enum Command {
     /// Kiro CLI hook: reads the hook event JSON on stdin and updates the display.
     /// Never fails the agent: always exits 0 and prints nothing on stdout.
     Hook,
-    /// Bridge OABSB Room mentions from `sbcli poll --mention` into `your_turn` cards.
+    /// Bridge OABSB Room mentions into `your_turn` cards via `GET /chat/<room>/fetch`.
     #[command(name = "oabsb-room")]
     OabsbRoom(oabsb_room::OabsbRoomArgs),
 }

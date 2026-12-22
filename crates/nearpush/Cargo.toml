@@ -14,7 +14,7 @@ clap.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 toml.workspace = true
 nearpush-common = { path = "../nearpush-common" }
 

@@ -5,10 +5,10 @@
 //! Message `body` fields are omitted at deserialization time and never written
 //! to disk, logged, or included in cards or Web Push payloads.
 //!
-//! Delivery uses `nearpush`'s in-process `send()` path (no child processes).
-//! The persisted `(epoch, cursor)` advances only after a send succeeds and
-//! the updated state file is durably saved (temp file + `fsync` + `rename` +
-//! parent directory `fsync` on Unix, mode `0600`).
+//! Delivery uses `nearpush`'s in-process `send()` path (no child processes)
+//! and is **at-least-once**: the persisted `(epoch, cursor)` advances only
+//! after a send succeeds and the updated state file is durably saved (temp
+//! file + `fsync` + `rename` + parent directory `fsync` on Unix, mode `0600`).
 //!
 //! Trust model: `nearpushd` never connects to the Room and never holds Room
 //! credentials. Room secrets live in `--secret-file` (defaulting to
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use reqwest::{Certificate, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
@@ -30,10 +30,24 @@ pub const SENDER_NAME: &str = "oabsb-room";
 pub const APP_NAME: &str = "OABSB Room";
 const MAX_LABEL_CHARS: usize = 48;
 const MAX_WAIT_SECS: u64 = 30;
+const MAX_LIMIT: usize = 500;
+const MAX_BACKOFF_SECS: u64 = 60;
 const MAX_STATE_BYTES: u64 = 64 * 1024;
+/// Bounded HTTP response size to avoid unbounded memory usage on malformed/oversized replies.
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const STATE_VERSION: u32 = 1;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Initial cursor behavior when no state file exists yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum StartAt {
+    /// Initialize `(epoch, cursor)` to the room's latest id without sending historical backlog.
+    #[default]
+    Latest,
+    /// Start from cursor `0` and replay historical mentions.
+    Beginning,
+}
 
 #[derive(Args, Debug, Clone)]
 pub struct OabsbRoomArgs {
@@ -72,6 +86,10 @@ pub struct OabsbRoomArgs {
     #[arg(long, env = "OABSB_STATE_FILE")]
     pub state_file: Option<PathBuf>,
 
+    /// Where to start when no state file exists yet (`latest` skips backlog; `beginning` replays).
+    #[arg(long, env = "OABSB_START_AT", value_enum, default_value_t = StartAt::Latest)]
+    pub start_at: StartAt,
+
     /// Long-poll wait timeout in seconds (1..=30).
     #[arg(long, env = "OABSB_WAIT", default_value_t = 25)]
     pub wait: u64,
@@ -80,7 +98,7 @@ pub struct OabsbRoomArgs {
     #[arg(long, env = "OABSB_INTERVAL", default_value_t = 1)]
     pub interval: u64,
 
-    /// Maximum number of messages per poll request (must be >= 1).
+    /// Maximum number of messages per poll request (1..=500).
     #[arg(long, env = "OABSB_LIMIT", default_value_t = 100)]
     pub limit: usize,
 
@@ -109,6 +127,8 @@ pub struct RoomMessage {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct FetchPage {
     pub messages: Vec<RoomMessage>,
+    #[serde(default)]
+    pub latest: Option<u64>,
     #[serde(default)]
     pub epoch: Option<u64>,
     #[serde(default)]
@@ -139,10 +159,19 @@ impl Default for BridgeState {
 }
 
 impl BridgeState {
+    #[cfg(test)]
     pub fn load(path: &Path) -> Result<Self, String> {
+        let (state, _existed) = Self::load_with_status(path)?;
+        Ok(state)
+    }
+
+    /// Loads state from disk and reports whether a state file already existed.
+    pub fn load_with_status(path: &Path) -> Result<(Self, bool), String> {
         let file = match File::open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), false));
+            }
             Err(e) => return Err(format!("cannot read state file {}: {e}", path.display())),
         };
         let meta = file
@@ -173,7 +202,7 @@ impl BridgeState {
                 path.display()
             ));
         }
-        Ok(state)
+        Ok((state, true))
     }
 
     /// Persist state atomically via sibling temp file + fsync + rename + parent dir fsync (Unix).
@@ -300,14 +329,38 @@ fn validate_identifier(kind: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_http_url(label: &str, url: &str) -> Result<(), String> {
+fn url_host(url: &str) -> Option<&str> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| format!("{label} must start with http:// or https://"))?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
-    if host.is_empty() {
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host_port = rest.split(['/', '?', '#']).next()?.trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(host_port)
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn validate_http_url(label: &str, url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err(format!("{label} must start with http:// or https://"));
+    }
+    if url_host(trimmed).is_none() {
         return Err(format!("{label} must include a non-empty host"));
     }
     Ok(())
@@ -349,8 +402,9 @@ fn sanitize_label(input: &str, fallback: &str) -> String {
     out
 }
 
-pub fn session_id(msg_id: u64) -> String {
-    format!("room#{msg_id}")
+/// Unique card session id scoped by room, epoch, and message id (`room/<room>/e<epoch>#<id>`).
+pub fn session_id(room: &str, epoch: Option<u64>, msg_id: u64) -> String {
+    format!("room/{room}/e{}#{msg_id}", epoch.unwrap_or(0))
 }
 
 /// Formats the privacy-safe one-line summary for a matching Room mention.
@@ -380,7 +434,11 @@ pub fn build_backlink(backlink_base: &str, room: &str, msg_id: u64) -> Result<St
 }
 
 /// Builds a privacy-safe `your_turn` card payload (no body).
-pub fn build_payload(cfg: &OabsbRoomArgs, msg: &RoomMessage) -> Result<Payload, String> {
+pub fn build_payload(
+    cfg: &OabsbRoomArgs,
+    epoch: Option<u64>,
+    msg: &RoomMessage,
+) -> Result<Payload, String> {
     let url = match cfg.backlink_base.as_deref().map(str::trim) {
         Some(base) if !base.is_empty() => Some(build_backlink(base, &cfg.room, msg.id)?),
         _ => None,
@@ -391,7 +449,7 @@ pub fn build_payload(cfg: &OabsbRoomArgs, msg: &RoomMessage) -> Result<Payload, 
         state: Some(AgentState::YourTurn),
         sender: Some(SENDER_NAME.to_string()),
         app: Some(APP_NAME.to_string()),
-        session: Some(session_id(msg.id)),
+        session: Some(session_id(&cfg.room, epoch, msg.id)),
         url,
         ..Default::default()
     })
@@ -449,8 +507,8 @@ pub fn validate_args(cfg: &OabsbRoomArgs) -> Result<(), String> {
     if cfg.interval == 0 {
         return Err("--interval must be >= 1 second".into());
     }
-    if cfg.limit == 0 {
-        return Err("--limit must be >= 1".into());
+    if cfg.limit == 0 || cfg.limit > MAX_LIMIT {
+        return Err(format!("--limit must be between 1 and {MAX_LIMIT}"));
     }
     if let Some(base) = cfg.backlink_base.as_deref() {
         if !base.trim().is_empty() {
@@ -460,14 +518,49 @@ pub fn validate_args(cfg: &OabsbRoomArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Categorized error returned by fetch/run_once so the loop can stop on terminal failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeError {
+    Terminal(String),
+    Transient(String),
+}
+
+impl std::fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Terminal(msg) | Self::Transient(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Source of mention-filtered Room pages (HTTP in production, fake in tests).
 pub trait RoomSource {
-    async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, String>;
+    async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, BridgeError>;
 }
 
 /// Destination for sanitized `your_turn` cards (in-process `crate::send` in production).
 pub trait CardSender {
     async fn send(&mut self, payload: &Payload) -> Result<u64, String>;
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading /fetch response body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "/fetch response body exceeds max size of {max_bytes} bytes"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("/fetch response body is not valid UTF-8: {e}"))
 }
 
 struct HttpRoomSource {
@@ -477,7 +570,7 @@ struct HttpRoomSource {
 }
 
 impl RoomSource for HttpRoomSource {
-    async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, String> {
+    async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, BridgeError> {
         let url = build_fetch_url(&self.cfg, after, epoch);
         let resp = self
             .client
@@ -485,19 +578,29 @@ impl RoomSource for HttpRoomSource {
             .bearer_auth(&self.secret)
             .send()
             .await
-            .map_err(|e| format!("GET /chat/{}/fetch failed: {e}", self.cfg.room))?;
+            .map_err(|e| {
+                BridgeError::Transient(format!("GET /chat/{}/fetch failed: {e}", self.cfg.room))
+            })?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("failed reading /fetch response body: {e}"))?;
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(BridgeError::Terminal(format!(
+                "/fetch rejected credentials ({status})"
+            )));
+        }
         if status == StatusCode::GONE {
-            return Err(format!("room {} was deleted ({status})", self.cfg.room));
+            return Err(BridgeError::Terminal(format!(
+                "room {} was deleted ({status})",
+                self.cfg.room
+            )));
         }
         if !status.is_success() {
-            return Err(format!("/fetch returned {status}: {text}"));
+            // Never log raw server error bodies to prevent leaking tokens or message content.
+            return Err(BridgeError::Transient(format!("/fetch returned {status}")));
         }
-        parse_fetch_page(&text)
+        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(BridgeError::Transient)?;
+        parse_fetch_page(&text).map_err(BridgeError::Transient)
     }
 }
 
@@ -518,24 +621,64 @@ pub struct PageOutcome {
     pub skipped: usize,
     pub dry_run_printed: usize,
     pub reset_applied: bool,
+    pub bootstrapped_latest: bool,
 }
 
 /// Processes a single fetched page against the bridge-owned `(epoch, cursor)` state.
 ///
 /// Invariants:
+/// - On a fresh state with `--start-at latest`, initializes `(epoch, cursor)` to the
+///   room's latest id without sending historical backlog.
 /// - Messages are sorted ascending by `id` before delivery.
-/// - In-memory `state` is never mutated until `save_atomic()` succeeds.
-/// - On send error, backlink error, or persistence error, returns `Err` without
-///   advancing `state` past the undelivered message.
+/// - Delivery is at-least-once: in-memory `state` is never mutated until `save_atomic()` succeeds.
+/// - Fails closed if a previously observed `epoch` disappears from the server response.
 /// - In `--dry-run`, never sends and never mutates or persists `state`.
 pub async fn process_page<S: CardSender>(
     cfg: &OabsbRoomArgs,
     state: &mut BridgeState,
     state_path: &Path,
+    is_fresh_state: bool,
     mut page: FetchPage,
     sender: &mut S,
-) -> Result<PageOutcome, String> {
+) -> Result<PageOutcome, BridgeError> {
     let mut outcome = PageOutcome::default();
+
+    // Fail closed if the server stops returning epoch after we have already observed one.
+    if state.epoch.is_some() && page.epoch.is_none() {
+        return Err(BridgeError::Transient(
+            "server response omitted epoch after an epoch was already recorded; state not advanced"
+                .into(),
+        ));
+    }
+
+    // First run with --start-at latest: fast-forward to room's latest cursor without flooding backlog.
+    if is_fresh_state && cfg.start_at == StartAt::Latest {
+        let latest_cursor = page
+            .latest
+            .or(page.cursor)
+            .unwrap_or_else(|| page.messages.iter().map(|m| m.id).max().unwrap_or(0));
+        let next = BridgeState {
+            version: STATE_VERSION,
+            epoch: page.epoch,
+            cursor: latest_cursor,
+        };
+        if cfg.dry_run {
+            println!(
+                "dry-run: would initialize state at epoch={:?} cursor={}",
+                next.epoch, next.cursor
+            );
+        } else {
+            next.save_atomic(state_path).map_err(|e| {
+                BridgeError::Transient(format!(
+                    "failed to persist initial latest cursor: {e}; in-memory state unchanged"
+                ))
+            })?;
+            *state = next;
+        }
+        outcome.bootstrapped_latest = true;
+        return Ok(outcome);
+    }
+
     let epoch_changed =
         matches!((state.epoch, page.epoch), (Some(prev), Some(next)) if prev != next);
     let is_reset = page.reset || epoch_changed;
@@ -557,11 +700,11 @@ pub async fn process_page<S: CardSender>(
             outcome.skipped += 1;
             continue;
         }
-        let payload = build_payload(cfg, msg).map_err(|e| {
-            format!(
-                "failed to build card for {}: {e}; state not advanced",
-                session_id(msg.id)
-            )
+        let sid = session_id(&cfg.room, next_epoch, msg.id);
+        let payload = build_payload(cfg, next_epoch, msg).map_err(|e| {
+            BridgeError::Transient(format!(
+                "failed to build card for {sid}: {e}; state not advanced"
+            ))
         })?;
         if cfg.dry_run {
             let url_part = payload
@@ -569,21 +712,14 @@ pub async fn process_page<S: CardSender>(
                 .as_deref()
                 .map(|u| format!(" url={u}"))
                 .unwrap_or_default();
-            println!(
-                "dry-run: session={} title={:?}{url_part}",
-                session_id(msg.id),
-                payload.title
-            );
+            println!("dry-run: session={sid} title={:?}{url_part}", payload.title);
             current_cursor = msg.id;
             outcome.dry_run_printed += 1;
             continue;
         }
 
         sender.send(&payload).await.map_err(|e| {
-            format!(
-                "send failed for {}: {e}; state not advanced",
-                session_id(msg.id)
-            )
+            BridgeError::Transient(format!("send failed for {sid}: {e}; state not advanced"))
         })?;
 
         let next = BridgeState {
@@ -592,10 +728,9 @@ pub async fn process_page<S: CardSender>(
             cursor: msg.id,
         };
         next.save_atomic(state_path).map_err(|e| {
-            format!(
-                "sent {} but failed to persist state: {e}; in-memory state unchanged",
-                session_id(msg.id)
-            )
+            BridgeError::Transient(format!(
+                "sent {sid} but failed to persist state: {e}; in-memory state unchanged"
+            ))
         })?;
         *state = next;
         current_cursor = msg.id;
@@ -611,7 +746,9 @@ pub async fn process_page<S: CardSender>(
                 cursor: scanned,
             };
             next.save_atomic(state_path).map_err(|e| {
-                format!("failed to persist cursor advance: {e}; in-memory state unchanged")
+                BridgeError::Transient(format!(
+                    "failed to persist cursor advance: {e}; in-memory state unchanged"
+                ))
             })?;
             *state = next;
             if is_reset {
@@ -628,11 +765,12 @@ pub async fn run_once<R: RoomSource, S: CardSender>(
     cfg: &OabsbRoomArgs,
     state: &mut BridgeState,
     state_path: &Path,
+    is_fresh_state: bool,
     source: &mut R,
     sender: &mut S,
-) -> Result<PageOutcome, String> {
+) -> Result<PageOutcome, BridgeError> {
     let page = source.fetch(state.cursor, state.epoch).await?;
-    process_page(cfg, state, state_path, page, sender).await
+    process_page(cfg, state, state_path, is_fresh_state, page, sender).await
 }
 
 fn build_http_client(timeout_secs: u64, ca_cert: Option<&Path>) -> Result<Client, String> {
@@ -659,6 +797,11 @@ fn build_http_client(timeout_secs: u64, ca_cert: Option<&Path>) -> Result<Client
 
 pub async fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> Result<(), String> {
     validate_args(cfg)?;
+    if cfg.base.trim().starts_with("http://") && !is_loopback_http(&cfg.base) {
+        eprintln!(
+            "oabsb-room: WARNING: --base uses cleartext http:// for a non-loopback host; Room bearer token will be sent unencrypted"
+        );
+    }
 
     let secret_path = match &cfg.secret_file {
         Some(p) => p.clone(),
@@ -670,7 +813,8 @@ pub async fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> 
         Some(p) => p.clone(),
         None => default_state_file(&cfg.room)?,
     };
-    let mut state = BridgeState::load(&state_path)?;
+    let (mut state, state_existed) = BridgeState::load_with_status(&state_path)?;
+    let mut is_fresh_state = !state_existed;
 
     let token = if cfg.dry_run {
         String::new()
@@ -693,20 +837,42 @@ pub async fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> 
         token,
     };
 
+    let base_backoff = cfg.interval;
+    let mut backoff_secs = base_backoff;
     loop {
-        match run_once(cfg, &mut state, &state_path, &mut source, &mut sender).await {
-            Ok(_) => {}
-            Err(e) => {
+        match run_once(
+            cfg,
+            &mut state,
+            &state_path,
+            is_fresh_state,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        {
+            Ok(_) => {
+                if !cfg.dry_run {
+                    is_fresh_state = false;
+                }
+                backoff_secs = base_backoff;
+            }
+            Err(BridgeError::Terminal(e)) => {
+                return Err(e);
+            }
+            Err(BridgeError::Transient(e)) => {
                 if cfg.once {
                     return Err(e);
                 }
-                eprintln!("oabsb-room: {e}");
+                eprintln!("oabsb-room: {e} (retrying in {backoff_secs}s)");
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = backoff_secs.saturating_mul(2).min(MAX_BACKOFF_SECS);
+                continue;
             }
         }
         if cfg.once {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_secs(cfg.interval));
+        tokio::time::sleep(Duration::from_secs(cfg.interval)).await;
     }
 }
 
@@ -726,6 +892,7 @@ mod tests {
             ca_cert: None,
             backlink_base: Some("https://room.example.ts.net".into()),
             state_file: None,
+            start_at: StartAt::Latest,
             wait: 25,
             interval: 1,
             limit: 100,
@@ -735,12 +902,16 @@ mod tests {
     }
 
     struct FakeSource {
-        pages: VecDeque<Result<FetchPage, String>>,
+        pages: VecDeque<Result<FetchPage, BridgeError>>,
         calls: Vec<(u64, Option<u64>)>,
     }
 
     impl RoomSource for FakeSource {
-        async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, String> {
+        async fn fetch(
+            &mut self,
+            after: u64,
+            epoch: Option<u64>,
+        ) -> Result<FetchPage, BridgeError> {
             self.calls.push((after, epoch));
             self.pages.pop_front().expect("unexpected extra fetch call")
         }
@@ -768,6 +939,19 @@ mod tests {
     }
 
     #[test]
+    fn session_id_is_unique_across_rooms_and_epochs() {
+        let r1_e1 = session_id("oab-coord", Some(1), 1);
+        let r2_e1 = session_id("agy-muse", Some(1), 1);
+        let r1_e2 = session_id("oab-coord", Some(2), 1);
+        assert_eq!(r1_e1, "room/oab-coord/e1#1");
+        assert_eq!(r2_e1, "room/agy-muse/e1#1");
+        assert_eq!(r1_e2, "room/oab-coord/e2#1");
+        assert_ne!(r1_e1, r2_e1);
+        assert_ne!(r1_e1, r1_e2);
+        assert_ne!(r2_e1, r1_e2);
+    }
+
+    #[test]
     fn format_summary_strips_body_and_sanitizes_fields() {
         let raw = r#"{"id":42,"from":"ttmuse\n\t@owner","type":"question","body":"SUPER_SECRET_TOKEN_XYZ full private message body","ts":"2026-12-20T16:00:00Z"}"#;
         let msg: RoomMessage = serde_json::from_str(raw).unwrap();
@@ -782,11 +966,11 @@ mod tests {
         let cfg = sample_cfg();
         let raw = r#"{"id":99,"from":"alice","body":"confidential sk-123456","ts":"2026-12-20T16:00:00Z"}"#;
         let msg: RoomMessage = serde_json::from_str(raw).unwrap();
-        let payload = build_payload(&cfg, &msg).unwrap();
+        let payload = build_payload(&cfg, Some(3), &msg).unwrap();
         assert_eq!(payload.state, Some(AgentState::YourTurn));
         assert_eq!(payload.sender.as_deref(), Some("oabsb-room"));
         assert_eq!(payload.app.as_deref(), Some("OABSB Room"));
-        assert_eq!(payload.session.as_deref(), Some("room#99"));
+        assert_eq!(payload.session.as_deref(), Some("room/oab-coord/e3#99"));
         assert_eq!(payload.title, "Room mention in oab-coord from alice");
         assert_eq!(
             payload.url.as_deref(),
@@ -848,6 +1032,10 @@ mod tests {
         assert!(validate_args(&bad).is_err());
 
         let mut bad = sample_cfg();
+        bad.limit = 501;
+        assert!(validate_args(&bad).is_err());
+
+        let mut bad = sample_cfg();
         bad.base = "ftp://p1sb.tailnet.ts.net".into();
         assert!(validate_args(&bad).is_err());
 
@@ -865,11 +1053,22 @@ mod tests {
     }
 
     #[test]
+    fn loopback_http_detection() {
+        assert!(is_loopback_http("http://127.0.0.1:8080"));
+        assert!(is_loopback_http("http://localhost:8080/x"));
+        assert!(is_loopback_http("http://[::1]:8080"));
+        assert!(!is_loopback_http("http://p1sb.tailnet.ts.net"));
+        assert!(!is_loopback_http("https://p1sb.tailnet.ts.net"));
+    }
+
+    #[test]
     fn state_load_validates_version_and_size_and_persists_atomically() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("state/oabsb-room.state.json");
 
-        assert_eq!(BridgeState::load(&path).unwrap(), BridgeState::default());
+        let (initial, existed) = BridgeState::load_with_status(&path).unwrap();
+        assert_eq!(initial, BridgeState::default());
+        assert!(!existed);
 
         let state = BridgeState {
             version: STATE_VERSION,
@@ -878,7 +1077,8 @@ mod tests {
         };
         state.save_atomic(&path).unwrap();
 
-        let reloaded = BridgeState::load(&path).unwrap();
+        let (reloaded, existed) = BridgeState::load_with_status(&path).unwrap();
+        assert!(existed);
         assert_eq!(reloaded, state);
 
         #[cfg(unix)]
@@ -905,6 +1105,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_once_start_at_latest_skips_backlog_then_delivers_new_messages() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let cfg = sample_cfg();
+        assert_eq!(cfg.start_at, StartAt::Latest);
+
+        let mut state = BridgeState::default();
+        let mut source = FakeSource {
+            pages: VecDeque::from([
+                Ok(FetchPage {
+                    messages: vec![
+                        RoomMessage {
+                            id: 1,
+                            from: "old1".into(),
+                            ts: "".into(),
+                        },
+                        RoomMessage {
+                            id: 2,
+                            from: "old2".into(),
+                            ts: "".into(),
+                        },
+                    ],
+                    latest: Some(10),
+                    epoch: Some(1),
+                    reset: false,
+                    cursor: Some(2),
+                }),
+                Ok(FetchPage {
+                    messages: vec![RoomMessage {
+                        id: 11,
+                        from: "alice".into(),
+                        ts: "".into(),
+                    }],
+                    latest: Some(11),
+                    epoch: Some(1),
+                    reset: false,
+                    cursor: Some(11),
+                }),
+            ]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::from([Ok(77)]),
+            sent: vec![],
+        };
+
+        // Fresh state with --start-at latest skips backlog and persists latest=10.
+        let out = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert!(out.bootstrapped_latest);
+        assert_eq!(out.sent, 0);
+        assert!(sender.sent.is_empty());
+        assert_eq!(state.epoch, Some(1));
+        assert_eq!(state.cursor, 10);
+        assert_eq!(BridgeState::load(&path).unwrap(), state);
+
+        // Next poll receives id=11 and delivers it with room/epoch-scoped session id.
+        let out2 = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert_eq!(out2.sent, 1);
+        assert_eq!(sender.sent.len(), 1);
+        assert_eq!(
+            sender.sent[0].session.as_deref(),
+            Some("room/oab-coord/e1#11")
+        );
+        assert_eq!(source.calls, vec![(0, None), (10, Some(1))]);
+        assert_eq!(state.cursor, 11);
+    }
+
+    #[tokio::test]
+    async fn run_once_start_at_beginning_replays_backlog() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let mut cfg = sample_cfg();
+        cfg.start_at = StartAt::Beginning;
+
+        let mut state = BridgeState::default();
+        let mut source = FakeSource {
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![
+                    RoomMessage {
+                        id: 1,
+                        from: "old1".into(),
+                        ts: "".into(),
+                    },
+                    RoomMessage {
+                        id: 2,
+                        from: "old2".into(),
+                        ts: "".into(),
+                    },
+                ],
+                latest: Some(2),
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(2),
+            })]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::from([Ok(1), Ok(2)]),
+            sent: vec![],
+        };
+
+        let out = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert!(!out.bootstrapped_latest);
+        assert_eq!(out.sent, 2);
+        assert_eq!(
+            sender.sent[0].session.as_deref(),
+            Some("room/oab-coord/e1#1")
+        );
+        assert_eq!(
+            sender.sent[1].session.as_deref(),
+            Some("room/oab-coord/e1#2")
+        );
+        assert_eq!(state.cursor, 2);
+    }
+
+    #[tokio::test]
     async fn run_once_send_failure_retries_and_advances_only_on_success() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("bridge.state.json");
@@ -924,12 +1246,14 @@ mod tests {
             pages: VecDeque::from([
                 Ok(FetchPage {
                     messages: vec![msg.clone()],
+                    latest: Some(15),
                     epoch: Some(1),
                     reset: false,
                     cursor: Some(15),
                 }),
                 Ok(FetchPage {
                     messages: vec![msg],
+                    latest: Some(15),
                     epoch: Some(1),
                     reset: false,
                     cursor: Some(15),
@@ -942,16 +1266,14 @@ mod tests {
             sent: vec![],
         };
 
-        // First attempt fails -> cursor MUST NOT advance to 11 or 15.
-        let err = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+        let err = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
             .await
             .unwrap_err();
-        assert!(err.contains("state not advanced"));
+        assert!(err.to_string().contains("state not advanced"));
         assert_eq!(state.cursor, 10);
         assert_eq!(BridgeState::load(&path).unwrap().cursor, 0);
 
-        // Second attempt fetches from cursor 10 again, succeeds, and advances to 15.
-        let ok = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+        let ok = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
             .await
             .unwrap();
         assert_eq!(ok.sent, 1);
@@ -986,6 +1308,7 @@ mod tests {
                         ts: "".into(),
                     },
                 ],
+                latest: Some(12),
                 epoch: Some(1),
                 reset: false,
                 cursor: Some(12),
@@ -997,19 +1320,21 @@ mod tests {
             sent: vec![],
         };
 
-        // id=10 is attempted before id=12, fails, so cursor stays at 5 (neither dropped).
         assert!(
-            run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+            run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
                 .await
                 .is_err()
         );
         assert_eq!(sender.sent.len(), 1);
-        assert_eq!(sender.sent[0].session.as_deref(), Some("room#10"));
+        assert_eq!(
+            sender.sent[0].session.as_deref(),
+            Some("room/oab-coord/e1#10")
+        );
         assert_eq!(state.cursor, 5);
     }
 
     #[tokio::test]
-    async fn run_once_epoch_change_resets_cursor_and_delivers_id_one() {
+    async fn run_once_epoch_change_resets_cursor_and_uses_distinct_session_id() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("bridge.state.json");
         let cfg = sample_cfg();
@@ -1026,6 +1351,7 @@ mod tests {
                     from: "alice".into(),
                     ts: "".into(),
                 }],
+                latest: Some(1),
                 epoch: Some(2),
                 reset: false,
                 cursor: Some(1),
@@ -1037,21 +1363,64 @@ mod tests {
             sent: vec![],
         };
 
-        let out = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+        let out = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
             .await
             .unwrap();
         assert_eq!(out.sent, 1);
         assert!(out.reset_applied);
-        assert_eq!(sender.sent[0].session.as_deref(), Some("room#1"));
+        assert_eq!(
+            sender.sent[0].session.as_deref(),
+            Some("room/oab-coord/e2#1")
+        );
+        assert_ne!(
+            sender.sent[0].session.as_deref(),
+            Some(session_id("oab-coord", Some(1), 1).as_str())
+        );
         assert_eq!(state.epoch, Some(2));
         assert_eq!(state.cursor, 1);
         assert_eq!(BridgeState::load(&path).unwrap(), state);
     }
 
     #[tokio::test]
+    async fn run_once_fails_closed_when_epoch_disappears() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let cfg = sample_cfg();
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 10,
+        };
+        let mut source = FakeSource {
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 11,
+                    from: "alice".into(),
+                    ts: "".into(),
+                }],
+                latest: Some(11),
+                epoch: None,
+                reset: false,
+                cursor: Some(11),
+            })]),
+            calls: vec![],
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::new(),
+            sent: vec![],
+        };
+
+        let err = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("omitted epoch"));
+        assert!(sender.sent.is_empty());
+        assert_eq!(state.cursor, 10);
+    }
+
+    #[tokio::test]
     async fn run_once_persistence_failure_does_not_poison_memory_state() {
         let dir = tempdir().unwrap();
-        // Point state_path at an existing directory so rename fails.
         let bad_path = dir.path().join("is_a_dir");
         fs::create_dir(&bad_path).unwrap();
 
@@ -1068,6 +1437,7 @@ mod tests {
                     from: "alice".into(),
                     ts: "".into(),
                 }],
+                latest: Some(11),
                 epoch: Some(1),
                 reset: false,
                 cursor: Some(11),
@@ -1079,10 +1449,10 @@ mod tests {
             sent: vec![],
         };
 
-        let err = run_once(&cfg, &mut state, &bad_path, &mut source, &mut sender)
+        let err = run_once(&cfg, &mut state, &bad_path, false, &mut source, &mut sender)
             .await
             .unwrap_err();
-        assert!(err.contains("in-memory state unchanged"));
+        assert!(err.to_string().contains("in-memory state unchanged"));
         assert_eq!(state.cursor, 10);
         assert_eq!(state.epoch, Some(1));
     }
@@ -1105,6 +1475,7 @@ mod tests {
                     from: "alice".into(),
                     ts: "".into(),
                 }],
+                latest: Some(20),
                 epoch: Some(1),
                 reset: false,
                 cursor: Some(20),
@@ -1116,7 +1487,7 @@ mod tests {
             sent: vec![],
         };
 
-        let out = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+        let out = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
             .await
             .unwrap();
         assert_eq!(out.dry_run_printed, 1);
@@ -1144,6 +1515,7 @@ mod tests {
                     from: "alice".into(),
                     ts: "".into(),
                 }],
+                latest: Some(11),
                 epoch: Some(1),
                 reset: false,
                 cursor: Some(11),
@@ -1155,10 +1527,10 @@ mod tests {
             sent: vec![],
         };
 
-        let err = run_once(&cfg, &mut state, &path, &mut source, &mut sender)
+        let err = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
             .await
             .unwrap_err();
-        assert!(err.contains("state not advanced"));
+        assert!(err.to_string().contains("state not advanced"));
         assert!(sender.sent.is_empty());
         assert_eq!(state.cursor, 10);
 
