@@ -99,9 +99,11 @@ Global `nearpush` flags (`--addr`, `--token-file`) are used by the in-process
   schema version before accepting persisted state.
 - HTTP responses are read with a bounded 2 MiB cap (64 KiB for `GET /room/<room>`);
   if a `/fetch` page exceeds 2 MiB, the bridge adaptively halves `limit` (down
-  to `1`) and retries to guarantee forward progress. Transient errors use
-  bounded exponential backoff (up to 60s), and permanent 4xx errors (except
-  `408` and `429`) exit non-zero immediately.
+  to `1`) and retries to guarantee forward progress. Once reduced, the learned
+  limit stays sticky in-process for subsequent polls (not persisted in state).
+  Transient errors use bounded exponential backoff (up to 60s); final `3xx`
+  redirects (after reqwest redirect following) and permanent `4xx` errors
+  (except `408` and `429`) exit non-zero immediately.
 
 ## Running on an always-on host
 
@@ -117,6 +119,13 @@ nearpush oabsb-room \
   --once \
   --dry-run
 ```
+
+> **Note:** On a fresh state (no state file yet) with the default
+> `--start-at latest`, `--once --dry-run` performs **only** the `GET /room/<room>`
+> metadata snapshot and exits. That validates auth and connectivity, **not**
+> `/fetch` or card rendering. To exercise `/fetch` and dry-run card rendering,
+> pass `--start-at beginning`, or omit `--once` and let the bridge run two loop
+> iterations (iteration 1 snapshots in memory; iteration 2 calls `/fetch`).
 
 Long-running invocation co-located with `nearpushd`:
 
