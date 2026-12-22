@@ -290,16 +290,15 @@ pub fn default_state_file(room: &str) -> Result<PathBuf, String> {
             PathBuf::from(home).join(".local/state")
         }
     };
-    let safe_room: String = room
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
+    let mut safe_room = String::with_capacity(room.len());
+    for b in room.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => {
+                safe_room.push(b as char);
             }
-        })
-        .collect();
+            _ => safe_room.push_str(&format!("%{b:02X}")),
+        }
+    }
     Ok(base
         .join("nearpush")
         .join(format!("oabsb-room-{safe_room}.state.json")))
@@ -378,11 +377,12 @@ fn validate_http_url(label: &str, url: &str) -> Result<(), String> {
 }
 
 fn is_terminal_status(status: StatusCode) -> bool {
-    status.is_client_error()
-        && !matches!(
-            status,
-            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-        )
+    status.is_redirection()
+        || (status.is_client_error()
+            && !matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            ))
 }
 
 /// RFC 3986 percent-encoding for unreserved characters (`A-Za-z0-9-_.~`).
@@ -702,22 +702,24 @@ pub struct PageOutcome {
 }
 
 /// Fetches a page, adaptively halving `limit` down to 1 if `/fetch` exceeds `MAX_RESPONSE_BYTES`.
+/// The reduced limit is written back through `limit` so subsequent polls stay sticky in-process.
 async fn fetch_with_adaptive_limit<R: RoomSource>(
     source: &mut R,
     after: u64,
     epoch: Option<u64>,
-    initial_limit: usize,
+    limit: &mut usize,
 ) -> Result<FetchPage, BridgeError> {
-    let mut limit = initial_limit.max(1);
+    *limit = (*limit).max(1);
     loop {
-        match source.fetch(after, epoch, limit).await {
+        let current = *limit;
+        match source.fetch(after, epoch, current).await {
             Ok(page) => return Ok(page),
-            Err(BridgeError::ResponseTooLarge(msg)) if limit > 1 => {
-                let next_limit = (limit / 2).max(1);
+            Err(BridgeError::ResponseTooLarge(msg)) if current > 1 => {
+                let next_limit = (current / 2).max(1);
                 eprintln!(
-                    "oabsb-room: {msg}; halving page limit ({limit} -> {next_limit}) and retrying"
+                    "oabsb-room: {msg}; halving page limit ({current} -> {next_limit}) and retrying"
                 );
-                limit = next_limit;
+                *limit = next_limit;
             }
             Err(e) => return Err(e),
         }
@@ -848,6 +850,7 @@ pub async fn run_once<R: RoomSource, S: CardSender>(
     state: &mut BridgeState,
     state_path: &Path,
     is_fresh_state: bool,
+    adaptive_limit: &mut usize,
     source: &mut R,
     sender: &mut S,
 ) -> Result<PageOutcome, BridgeError> {
@@ -878,7 +881,7 @@ pub async fn run_once<R: RoomSource, S: CardSender>(
         });
     }
 
-    let page = fetch_with_adaptive_limit(source, state.cursor, state.epoch, cfg.limit).await?;
+    let page = fetch_with_adaptive_limit(source, state.cursor, state.epoch, adaptive_limit).await?;
     process_page(cfg, state, state_path, page, sender).await
 }
 
@@ -951,12 +954,14 @@ pub async fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> 
 
     let base_backoff = cfg.interval;
     let mut backoff_secs = base_backoff;
+    let mut adaptive_limit = cfg.limit.max(1);
     loop {
         match run_once(
             &cfg,
             &mut state,
             &state_path,
             is_fresh_state,
+            &mut adaptive_limit,
             &mut source,
             &mut sender,
         )
@@ -1092,7 +1097,35 @@ mod tests {
     }
 
     #[test]
+    fn default_state_file_avoids_name_collisions() {
+        let p_dot = default_state_file("a.b").unwrap();
+        let p_underscore = default_state_file("a_b").unwrap();
+        let p_dash = default_state_file("a-b").unwrap();
+        let p_pct = default_state_file("a%2Eb").unwrap();
+        assert_ne!(p_dot, p_underscore);
+        assert_ne!(p_dot, p_dash);
+        assert_ne!(p_underscore, p_dash);
+        assert_ne!(p_dot, p_pct);
+        assert_eq!(
+            p_dot.file_name().unwrap().to_str().unwrap(),
+            "oabsb-room-a%2Eb.state.json"
+        );
+        assert_eq!(
+            p_underscore.file_name().unwrap().to_str().unwrap(),
+            "oabsb-room-a_b.state.json"
+        );
+        assert_eq!(
+            p_dash.file_name().unwrap().to_str().unwrap(),
+            "oabsb-room-a-b.state.json"
+        );
+    }
+
+    #[test]
     fn terminal_status_classification() {
+        assert!(is_terminal_status(StatusCode::MOVED_PERMANENTLY));
+        assert!(is_terminal_status(StatusCode::FOUND));
+        assert!(is_terminal_status(StatusCode::TEMPORARY_REDIRECT));
+        assert!(is_terminal_status(StatusCode::PERMANENT_REDIRECT));
         assert!(is_terminal_status(StatusCode::BAD_REQUEST));
         assert!(is_terminal_status(StatusCode::UNAUTHORIZED));
         assert!(is_terminal_status(StatusCode::FORBIDDEN));
@@ -1291,9 +1324,18 @@ mod tests {
         };
 
         // Round 1: instant GET /room/<room> snapshot (no /fetch long-poll wait).
-        let out = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let mut adaptive_limit = cfg.limit;
+        let out = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            true,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert!(out.bootstrapped_latest);
         assert_eq!(source.meta_calls, 1);
         assert!(source.fetch_calls.is_empty());
@@ -1303,9 +1345,17 @@ mod tests {
         assert_eq!(BridgeState::load(&path).unwrap(), state);
 
         // Round 2: live mention arriving right after snapshot is delivered (not swallowed).
-        let out2 = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let out2 = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert_eq!(out2.sent, 1);
         assert_eq!(sender.sent.len(), 1);
         assert_eq!(
@@ -1349,17 +1399,34 @@ mod tests {
             sent: vec![],
         };
 
-        let out = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let mut adaptive_limit = cfg.limit;
+        let out = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            true,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert!(out.bootstrapped_latest);
         assert!(!path.exists());
         assert_eq!(state.epoch, Some(2));
         assert_eq!(state.cursor, 10);
 
-        let out2 = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let out2 = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert_eq!(out2.dry_run_printed, 1);
         assert_eq!(out2.sent, 0);
         assert!(sender.sent.is_empty());
@@ -1378,34 +1445,83 @@ mod tests {
         };
 
         // Simulate 32 x 64 KiB messages exceeding 2 MiB: any limit > 31 fails ResponseTooLarge.
-        let mut source = FakeSource::with_pages([Ok(FetchPage {
-            messages: vec![RoomMessage {
-                id: 1,
-                from: "alice".into(),
-                ts: "".into(),
-            }],
-            latest: Some(32),
-            epoch: Some(1),
-            reset: false,
-            cursor: Some(25),
-        })]);
+        let mut source = FakeSource::with_pages([
+            Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 1,
+                    from: "alice".into(),
+                    ts: "".into(),
+                }],
+                latest: Some(32),
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(25),
+            }),
+            Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 26,
+                    from: "bob".into(),
+                    ts: "".into(),
+                }],
+                latest: Some(32),
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(32),
+            }),
+        ]);
         source.max_page_limit = Some(31);
 
         let mut sender = FakeSender {
-            results: VecDeque::from([Ok(1)]),
+            results: VecDeque::from([Ok(1), Ok(2)]),
             sent: vec![],
         };
 
-        let out = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let mut adaptive_limit = cfg.limit;
+        let out = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.sent, 1);
+        assert_eq!(adaptive_limit, 25);
         assert_eq!(
             source.fetch_calls,
             vec![(0, Some(1), 100), (0, Some(1), 50), (0, Some(1), 25)]
         );
         assert_eq!(state.cursor, 25);
         assert_eq!(BridgeState::load(&path).unwrap().cursor, 25);
+
+        // Second consecutive poll must start at the learned limit (25), not 100.
+        let out2 = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.sent, 1);
+        assert_eq!(adaptive_limit, 25);
+        assert_eq!(
+            source.fetch_calls,
+            vec![
+                (0, Some(1), 100),
+                (0, Some(1), 50),
+                (0, Some(1), 25),
+                (25, Some(1), 25),
+            ]
+        );
+        assert_eq!(state.cursor, 32);
+        assert_eq!(BridgeState::load(&path).unwrap().cursor, 32);
     }
 
     #[tokio::test]
@@ -1439,9 +1555,18 @@ mod tests {
             sent: vec![],
         };
 
-        let out = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let mut adaptive_limit = cfg.limit;
+        let out = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            true,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert!(!out.bootstrapped_latest);
         assert_eq!(out.sent, 2);
         assert_eq!(
@@ -1492,16 +1617,33 @@ mod tests {
             sent: vec![],
         };
 
-        let err = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap_err();
+        let mut adaptive_limit = cfg.limit;
+        let err = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("state not advanced"));
         assert_eq!(state.cursor, 10);
         assert_eq!(BridgeState::load(&path).unwrap().cursor, 0);
 
-        let ok = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let ok = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert_eq!(ok.sent, 1);
         assert_eq!(
             source.fetch_calls,
@@ -1546,10 +1688,19 @@ mod tests {
             sent: vec![],
         };
 
+        let mut adaptive_limit = cfg.limit;
         assert!(
-            run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-                .await
-                .is_err()
+            run_once(
+                &cfg,
+                &mut state,
+                &path,
+                false,
+                &mut adaptive_limit,
+                &mut source,
+                &mut sender
+            )
+            .await
+            .is_err()
         );
         assert_eq!(sender.sent.len(), 1);
         assert_eq!(
@@ -1586,9 +1737,18 @@ mod tests {
             sent: vec![],
         };
 
-        let out = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let mut adaptive_limit = cfg.limit;
+        let out = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.sent, 1);
         assert!(out.reset_applied);
         assert_eq!(
@@ -1630,9 +1790,18 @@ mod tests {
             sent: vec![],
         };
 
-        let err = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap_err();
+        let mut adaptive_limit = cfg.limit;
+        let err = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("omitted epoch"));
         assert!(sender.sent.is_empty());
         assert_eq!(state.cursor, 10);
@@ -1666,9 +1835,18 @@ mod tests {
             sent: vec![],
         };
 
-        let err = run_once(&cfg, &mut state, &bad_path, false, &mut source, &mut sender)
-            .await
-            .unwrap_err();
+        let mut adaptive_limit = cfg.limit;
+        let err = run_once(
+            &cfg,
+            &mut state,
+            &bad_path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("in-memory state unchanged"));
         assert_eq!(state.cursor, 10);
         assert_eq!(state.epoch, Some(1));
@@ -1701,9 +1879,18 @@ mod tests {
             sent: vec![],
         };
 
-        let out = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap();
+        let mut adaptive_limit = cfg.limit;
+        let out = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.dry_run_printed, 1);
         assert_eq!(out.sent, 0);
         assert!(sender.sent.is_empty());
@@ -1738,9 +1925,18 @@ mod tests {
             sent: vec![],
         };
 
-        let err = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap_err();
+        let mut adaptive_limit = cfg.limit;
+        let err = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("state not advanced"));
         assert!(sender.sent.is_empty());
         assert_eq!(state.cursor, 10);
@@ -1776,9 +1972,18 @@ mod tests {
             sent: vec![],
         };
 
-        let err = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
-            .await
-            .unwrap_err();
+        let mut adaptive_limit = cfg.limit;
+        let err = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            false,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("omitted cursor"));
         assert!(sender.sent.is_empty());
         assert_eq!(state.epoch, Some(1));
@@ -1811,9 +2016,18 @@ mod tests {
             sent: vec![],
         };
 
-        let err = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
-            .await
-            .unwrap_err();
+        let mut adaptive_limit = cfg.limit;
+        let err = run_once(
+            &cfg,
+            &mut state,
+            &path,
+            true,
+            &mut adaptive_limit,
+            &mut source,
+            &mut sender,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("omitted epoch"));
         assert!(sender.sent.is_empty());
         assert_eq!(state, BridgeState::default());
