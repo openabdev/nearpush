@@ -3,6 +3,7 @@
 
 mod hook;
 mod kiro;
+mod oabsb_room;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -37,6 +38,9 @@ enum Command {
     /// Kiro CLI hook: reads the hook event JSON on stdin and updates the display.
     /// Never fails the agent: always exits 0 and prints nothing on stdout.
     Hook,
+    /// Bridge OABSB Room mentions into `your_turn` cards via `GET /chat/<room>/fetch`.
+    #[command(name = "oabsb-room")]
+    OabsbRoom(oabsb_room::OabsbRoomArgs),
 }
 
 #[derive(clap::Args)]
@@ -327,6 +331,9 @@ async fn run(cli: Cli) -> Result<(), String> {
         Command::Hook => {
             hook::run(&cli.addr, cli.token_file).await;
             Ok(())
+        }
+        Command::OabsbRoom(a) => {
+            oabsb_room::run(&a, &cli.addr, cli.token_file.as_deref()).await
         }
         Command::Send(a) => {
             let token_file = match cli.token_file {
