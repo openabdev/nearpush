@@ -76,9 +76,11 @@ Global `nearpush` flags (`--addr`, `--token-file`) are used by the in-process
   (or the process crashes between them), the message is resent on restart by
   design rather than silently lost.
 - **First-run behavior**: when no state file exists yet, `--start-at latest`
-  (the default) initializes `(epoch, cursor)` to the server's `latest` id
-  without flooding historical mentions. Pass `--start-at beginning` only when
-  you intentionally want to replay the room's backlog.
+  (the default) snapshots `(epoch, latest)` instantly via `GET /room/<room>`
+  (no long-poll wait, no backlog download) so live mentions arriving right
+  after startup are not swallowed. Pass `--start-at beginning` only when you
+  intentionally want to replay the room's backlog. In `--dry-run`, the
+  snapshot is kept in memory only so subsequent rounds print would-be cards.
 - The bridge owns the single authoritative delivery cursor `(epoch, cursor)` in
   `--state-file`. Because `GET /chat/<room>/fetch` is read-only and stateless,
   failed sends, malformed responses, backlink errors, and `--dry-run` runs
@@ -95,9 +97,11 @@ Global `nearpush` flags (`--addr`, `--token-file`) are used by the in-process
   calls `sync_all()` on the parent directory (Unix).
 - `BridgeState::load()` enforces a 64 KiB max file size and checks the state
   schema version before accepting persisted state.
-- HTTP responses are read with a bounded 2 MiB cap, transient errors use
-  bounded exponential backoff (up to 60s), and terminal errors (`401`, `403`,
-  `410 GONE`) exit non-zero immediately.
+- HTTP responses are read with a bounded 2 MiB cap (64 KiB for `GET /room/<room>`);
+  if a `/fetch` page exceeds 2 MiB, the bridge adaptively halves `limit` (down
+  to `1`) and retries to guarantee forward progress. Transient errors use
+  bounded exponential backoff (up to 60s), and permanent 4xx errors (except
+  `408` and `429`) exit non-zero immediately.
 
 ## Running on an always-on host
 

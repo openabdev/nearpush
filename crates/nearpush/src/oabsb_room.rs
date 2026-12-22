@@ -2,6 +2,8 @@
 //!
 //! Fetches mention-filtered messages directly from the OABSB Room HTTP API
 //! (`GET /chat/<room>/fetch`) with an explicit bridge-owned `(epoch, cursor)`.
+//! On a fresh state with `--start-at latest` (default), snapshots `(epoch, latest)`
+//! via `GET /room/<room>` (no long-poll wait, no backlog download) before polling.
 //! Message `body` fields are omitted at deserialization time and never written
 //! to disk, logged, or included in cards or Web Push payloads.
 //!
@@ -33,8 +35,10 @@ const MAX_WAIT_SECS: u64 = 30;
 const MAX_LIMIT: usize = 500;
 const MAX_BACKOFF_SECS: u64 = 60;
 const MAX_STATE_BYTES: u64 = 64 * 1024;
-/// Bounded HTTP response size to avoid unbounded memory usage on malformed/oversized replies.
+/// Bounded HTTP response size. If a `/fetch` page exceeds this cap, the bridge
+/// adaptively halves the effective `limit` (down to 1) and retries.
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_META_BYTES: usize = 64 * 1024;
 const STATE_VERSION: u32 = 1;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -42,7 +46,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Initial cursor behavior when no state file exists yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum StartAt {
-    /// Initialize `(epoch, cursor)` to the room's latest id without sending historical backlog.
+    /// Snapshot `(epoch, latest)` via `GET /room/<room>` without sending historical backlog.
     #[default]
     Latest,
     /// Start from cursor `0` and replay historical mentions.
@@ -121,6 +125,13 @@ pub struct RoomMessage {
     pub from: String,
     #[serde(default)]
     pub ts: String,
+}
+
+/// Metadata returned by `GET /room/<room>` (instant, no message bodies).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct RoomMeta {
+    pub latest: u64,
+    pub epoch: u64,
 }
 
 /// Subset of the `openab-sb` `/chat/<room>/fetch` JSON response.
@@ -366,6 +377,14 @@ fn validate_http_url(label: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_terminal_status(status: StatusCode) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
 /// RFC 3986 percent-encoding for unreserved characters (`A-Za-z0-9-_.~`).
 pub fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -455,12 +474,24 @@ pub fn build_payload(
     })
 }
 
-pub fn build_fetch_url(cfg: &OabsbRoomArgs, after: u64, epoch: Option<u64>) -> String {
-    let mut url = format!(
-        "{}/chat/{}/fetch?after={after}&limit={}&wait={}",
+pub fn build_meta_url(cfg: &OabsbRoomArgs) -> String {
+    format!(
+        "{}/room/{}",
         cfg.base.trim_end_matches('/'),
         percent_encode(&cfg.room),
-        cfg.limit,
+    )
+}
+
+pub fn build_fetch_url(
+    cfg: &OabsbRoomArgs,
+    after: u64,
+    epoch: Option<u64>,
+    limit: usize,
+) -> String {
+    let mut url = format!(
+        "{}/chat/{}/fetch?after={after}&limit={limit}&wait={}",
+        cfg.base.trim_end_matches('/'),
+        percent_encode(&cfg.room),
         cfg.wait,
     );
     if let Some(ep) = epoch {
@@ -488,6 +519,10 @@ pub fn parse_fetch_page(raw: &str) -> Result<FetchPage, String> {
     serde_json::from_str(raw).map_err(|e| format!("invalid /fetch JSON response: {e}"))
 }
 
+pub fn parse_room_meta(raw: &str) -> Result<RoomMeta, String> {
+    serde_json::from_str(raw).map_err(|e| format!("invalid /room JSON response: {e}"))
+}
+
 pub fn validate_args(cfg: &OabsbRoomArgs) -> Result<(), String> {
     validate_http_url("--base", &cfg.base)?;
     validate_identifier("room", cfg.room.trim())?;
@@ -512,30 +547,40 @@ pub fn validate_args(cfg: &OabsbRoomArgs) -> Result<(), String> {
     }
     if let Some(base) = cfg.backlink_base.as_deref() {
         if !base.trim().is_empty() {
-            let _ = build_backlink(base, &cfg.room, 0)?;
+            let _ = build_backlink(base, cfg.room.trim(), 0)?;
         }
     }
     Ok(())
 }
 
-/// Categorized error returned by fetch/run_once so the loop can stop on terminal failures.
+/// Categorized error returned by fetch/run_once so the loop can stop on terminal failures
+/// or adaptively halve `limit` on oversized `/fetch` responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeError {
     Terminal(String),
     Transient(String),
+    ResponseTooLarge(String),
 }
 
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Terminal(msg) | Self::Transient(msg) => f.write_str(msg),
+            Self::Terminal(msg) | Self::Transient(msg) | Self::ResponseTooLarge(msg) => {
+                f.write_str(msg)
+            }
         }
     }
 }
 
-/// Source of mention-filtered Room pages (HTTP in production, fake in tests).
+/// Source of Room metadata and mention-filtered pages (HTTP in production, fake in tests).
 pub trait RoomSource {
-    async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, BridgeError>;
+    async fn fetch_meta(&mut self) -> Result<RoomMeta, BridgeError>;
+    async fn fetch(
+        &mut self,
+        after: u64,
+        epoch: Option<u64>,
+        limit: usize,
+    ) -> Result<FetchPage, BridgeError>;
 }
 
 /// Destination for sanitized `your_turn` cards (in-process `crate::send` in production).
@@ -546,21 +591,24 @@ pub trait CardSender {
 async fn read_bounded_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
-) -> Result<String, String> {
+    label: &str,
+) -> Result<String, BridgeError> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("failed reading /fetch response body: {e}"))?
+        .map_err(|e| BridgeError::Transient(format!("failed reading {label} response body: {e}")))?
     {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!(
-                "/fetch response body exceeds max size of {max_bytes} bytes"
-            ));
+            return Err(BridgeError::ResponseTooLarge(format!(
+                "{label} response body exceeds max size of {max_bytes} bytes"
+            )));
         }
         buf.extend_from_slice(&chunk);
     }
-    String::from_utf8(buf).map_err(|e| format!("/fetch response body is not valid UTF-8: {e}"))
+    String::from_utf8(buf).map_err(|e| {
+        BridgeError::Transient(format!("{label} response body is not valid UTF-8: {e}"))
+    })
 }
 
 struct HttpRoomSource {
@@ -570,8 +618,41 @@ struct HttpRoomSource {
 }
 
 impl RoomSource for HttpRoomSource {
-    async fn fetch(&mut self, after: u64, epoch: Option<u64>) -> Result<FetchPage, BridgeError> {
-        let url = build_fetch_url(&self.cfg, after, epoch);
+    async fn fetch_meta(&mut self) -> Result<RoomMeta, BridgeError> {
+        let url = build_meta_url(&self.cfg);
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.secret)
+            .send()
+            .await
+            .map_err(|e| {
+                BridgeError::Transient(format!("GET /room/{} failed: {e}", self.cfg.room))
+            })?;
+        let status = resp.status();
+        if status == StatusCode::GONE {
+            return Err(BridgeError::Terminal(format!(
+                "room {} was deleted ({status})",
+                self.cfg.room
+            )));
+        }
+        if is_terminal_status(status) {
+            return Err(BridgeError::Terminal(format!("/room returned {status}")));
+        }
+        if !status.is_success() {
+            return Err(BridgeError::Transient(format!("/room returned {status}")));
+        }
+        let text = read_bounded_body(resp, MAX_META_BYTES, "/room").await?;
+        parse_room_meta(&text).map_err(BridgeError::Transient)
+    }
+
+    async fn fetch(
+        &mut self,
+        after: u64,
+        epoch: Option<u64>,
+        limit: usize,
+    ) -> Result<FetchPage, BridgeError> {
+        let url = build_fetch_url(&self.cfg, after, epoch, limit);
         let resp = self
             .client
             .get(&url)
@@ -582,24 +663,20 @@ impl RoomSource for HttpRoomSource {
                 BridgeError::Transient(format!("GET /chat/{}/fetch failed: {e}", self.cfg.room))
             })?;
         let status = resp.status();
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            return Err(BridgeError::Terminal(format!(
-                "/fetch rejected credentials ({status})"
-            )));
-        }
         if status == StatusCode::GONE {
             return Err(BridgeError::Terminal(format!(
                 "room {} was deleted ({status})",
                 self.cfg.room
             )));
         }
-        if !status.is_success() {
+        if is_terminal_status(status) {
             // Never log raw server error bodies to prevent leaking tokens or message content.
+            return Err(BridgeError::Terminal(format!("/fetch returned {status}")));
+        }
+        if !status.is_success() {
             return Err(BridgeError::Transient(format!("/fetch returned {status}")));
         }
-        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES)
-            .await
-            .map_err(BridgeError::Transient)?;
+        let text = read_bounded_body(resp, MAX_RESPONSE_BYTES, "/fetch").await?;
         parse_fetch_page(&text).map_err(BridgeError::Transient)
     }
 }
@@ -624,11 +701,32 @@ pub struct PageOutcome {
     pub bootstrapped_latest: bool,
 }
 
+/// Fetches a page, adaptively halving `limit` down to 1 if `/fetch` exceeds `MAX_RESPONSE_BYTES`.
+async fn fetch_with_adaptive_limit<R: RoomSource>(
+    source: &mut R,
+    after: u64,
+    epoch: Option<u64>,
+    initial_limit: usize,
+) -> Result<FetchPage, BridgeError> {
+    let mut limit = initial_limit.max(1);
+    loop {
+        match source.fetch(after, epoch, limit).await {
+            Ok(page) => return Ok(page),
+            Err(BridgeError::ResponseTooLarge(msg)) if limit > 1 => {
+                let next_limit = (limit / 2).max(1);
+                eprintln!(
+                    "oabsb-room: {msg}; halving page limit ({limit} -> {next_limit}) and retrying"
+                );
+                limit = next_limit;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Processes a single fetched page against the bridge-owned `(epoch, cursor)` state.
 ///
 /// Invariants:
-/// - On a fresh state with `--start-at latest`, initializes `(epoch, cursor)` to the
-///   room's latest id without sending historical backlog.
 /// - Messages are sorted ascending by `id` before delivery.
 /// - Delivery is at-least-once: in-memory `state` is never mutated until `save_atomic()` succeeds.
 /// - Fails closed if a previously observed `epoch` disappears from the server response.
@@ -637,7 +735,6 @@ pub async fn process_page<S: CardSender>(
     cfg: &OabsbRoomArgs,
     state: &mut BridgeState,
     state_path: &Path,
-    is_fresh_state: bool,
     mut page: FetchPage,
     sender: &mut S,
 ) -> Result<PageOutcome, BridgeError> {
@@ -649,34 +746,6 @@ pub async fn process_page<S: CardSender>(
             "server response omitted epoch after an epoch was already recorded; state not advanced"
                 .into(),
         ));
-    }
-
-    // First run with --start-at latest: fast-forward to room's latest cursor without flooding backlog.
-    if is_fresh_state && cfg.start_at == StartAt::Latest {
-        let latest_cursor = page
-            .latest
-            .or(page.cursor)
-            .unwrap_or_else(|| page.messages.iter().map(|m| m.id).max().unwrap_or(0));
-        let next = BridgeState {
-            version: STATE_VERSION,
-            epoch: page.epoch,
-            cursor: latest_cursor,
-        };
-        if cfg.dry_run {
-            println!(
-                "dry-run: would initialize state at epoch={:?} cursor={}",
-                next.epoch, next.cursor
-            );
-        } else {
-            next.save_atomic(state_path).map_err(|e| {
-                BridgeError::Transient(format!(
-                    "failed to persist initial latest cursor: {e}; in-memory state unchanged"
-                ))
-            })?;
-            *state = next;
-        }
-        outcome.bootstrapped_latest = true;
-        return Ok(outcome);
     }
 
     let epoch_changed =
@@ -760,7 +829,12 @@ pub async fn process_page<S: CardSender>(
     Ok(outcome)
 }
 
-/// Executes one fetch-and-deliver cycle using injectable `RoomSource` and `CardSender`.
+/// Executes one bootstrap or fetch-and-deliver cycle using injectable `RoomSource` and `CardSender`.
+///
+/// When `is_fresh_state && cfg.start_at == StartAt::Latest`, snapshots `(epoch, latest)` via
+/// `GET /room/<room>` (instant, no long-poll wait, no backlog download) instead of calling
+/// `/fetch`. In `--dry-run`, commits the snapshot in memory only so subsequent rounds print
+/// would-be cards for newly arriving mentions without persisting anything.
 pub async fn run_once<R: RoomSource, S: CardSender>(
     cfg: &OabsbRoomArgs,
     state: &mut BridgeState,
@@ -769,8 +843,35 @@ pub async fn run_once<R: RoomSource, S: CardSender>(
     source: &mut R,
     sender: &mut S,
 ) -> Result<PageOutcome, BridgeError> {
-    let page = source.fetch(state.cursor, state.epoch).await?;
-    process_page(cfg, state, state_path, is_fresh_state, page, sender).await
+    if is_fresh_state && cfg.start_at == StartAt::Latest {
+        let meta = source.fetch_meta().await?;
+        let next = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(meta.epoch),
+            cursor: meta.latest,
+        };
+        if cfg.dry_run {
+            println!(
+                "dry-run: snapshot state in memory at epoch={:?} cursor={}",
+                next.epoch, next.cursor
+            );
+            *state = next;
+        } else {
+            next.save_atomic(state_path).map_err(|e| {
+                BridgeError::Transient(format!(
+                    "failed to persist initial latest cursor: {e}; in-memory state unchanged"
+                ))
+            })?;
+            *state = next;
+        }
+        return Ok(PageOutcome {
+            bootstrapped_latest: true,
+            ..Default::default()
+        });
+    }
+
+    let page = fetch_with_adaptive_limit(source, state.cursor, state.epoch, cfg.limit).await?;
+    process_page(cfg, state, state_path, page, sender).await
 }
 
 fn build_http_client(timeout_secs: u64, ca_cert: Option<&Path>) -> Result<Client, String> {
@@ -797,6 +898,9 @@ fn build_http_client(timeout_secs: u64, ca_cert: Option<&Path>) -> Result<Client
 
 pub async fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> Result<(), String> {
     validate_args(cfg)?;
+    let mut cfg = cfg.clone();
+    cfg.room = cfg.room.trim().to_string();
+
     if cfg.base.trim().starts_with("http://") && !is_loopback_http(&cfg.base) {
         eprintln!(
             "oabsb-room: WARNING: --base uses cleartext http:// for a non-loopback host; Room bearer token will be sent unencrypted"
@@ -841,7 +945,7 @@ pub async fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> 
     let mut backoff_secs = base_backoff;
     loop {
         match run_once(
-            cfg,
+            &cfg,
             &mut state,
             &state_path,
             is_fresh_state,
@@ -851,15 +955,13 @@ pub async fn run(cfg: &OabsbRoomArgs, addr: &str, token_file: Option<&Path>) -> 
         .await
         {
             Ok(_) => {
-                if !cfg.dry_run {
-                    is_fresh_state = false;
-                }
+                is_fresh_state = false;
                 backoff_secs = base_backoff;
             }
             Err(BridgeError::Terminal(e)) => {
                 return Err(e);
             }
-            Err(BridgeError::Transient(e)) => {
+            Err(BridgeError::Transient(e) | BridgeError::ResponseTooLarge(e)) => {
                 if cfg.once {
                     return Err(e);
                 }
@@ -902,17 +1004,47 @@ mod tests {
     }
 
     struct FakeSource {
+        metas: VecDeque<Result<RoomMeta, BridgeError>>,
         pages: VecDeque<Result<FetchPage, BridgeError>>,
-        calls: Vec<(u64, Option<u64>)>,
+        meta_calls: usize,
+        fetch_calls: Vec<(u64, Option<u64>, usize)>,
+        max_page_limit: Option<usize>,
+    }
+
+    impl FakeSource {
+        fn with_pages(pages: impl IntoIterator<Item = Result<FetchPage, BridgeError>>) -> Self {
+            Self {
+                metas: VecDeque::new(),
+                pages: pages.into_iter().collect(),
+                meta_calls: 0,
+                fetch_calls: vec![],
+                max_page_limit: None,
+            }
+        }
     }
 
     impl RoomSource for FakeSource {
+        async fn fetch_meta(&mut self) -> Result<RoomMeta, BridgeError> {
+            self.meta_calls += 1;
+            self.metas
+                .pop_front()
+                .expect("unexpected extra fetch_meta call")
+        }
+
         async fn fetch(
             &mut self,
             after: u64,
             epoch: Option<u64>,
+            limit: usize,
         ) -> Result<FetchPage, BridgeError> {
-            self.calls.push((after, epoch));
+            self.fetch_calls.push((after, epoch, limit));
+            if let Some(max_ok) = self.max_page_limit {
+                if limit > max_ok {
+                    return Err(BridgeError::ResponseTooLarge(
+                        "/fetch response body exceeds max size of 2097152 bytes".into(),
+                    ));
+                }
+            }
             self.pages.pop_front().expect("unexpected extra fetch call")
         }
     }
@@ -949,6 +1081,19 @@ mod tests {
         assert_ne!(r1_e1, r2_e1);
         assert_ne!(r1_e1, r1_e2);
         assert_ne!(r2_e1, r1_e2);
+    }
+
+    #[test]
+    fn terminal_status_classification() {
+        assert!(is_terminal_status(StatusCode::BAD_REQUEST));
+        assert!(is_terminal_status(StatusCode::UNAUTHORIZED));
+        assert!(is_terminal_status(StatusCode::FORBIDDEN));
+        assert!(is_terminal_status(StatusCode::NOT_FOUND));
+        assert!(is_terminal_status(StatusCode::GONE));
+        assert!(!is_terminal_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(!is_terminal_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(!is_terminal_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(!is_terminal_status(StatusCode::SERVICE_UNAVAILABLE));
     }
 
     #[test]
@@ -998,13 +1143,16 @@ mod tests {
     }
 
     #[test]
-    fn build_fetch_url_encodes_params_and_strips_at_prefix() {
+    fn build_meta_and_fetch_urls_encode_params_and_strip_at_prefix() {
         let mut cfg = sample_cfg();
         cfg.base = "https://p1sb.tailnet.ts.net/".into();
-        cfg.limit = 50;
         cfg.from = vec!["tt muse".into()];
         cfg.mention = vec!["@pahud".into(), " ".into()];
-        let url = build_fetch_url(&cfg, 42, Some(3));
+        assert_eq!(
+            build_meta_url(&cfg),
+            "https://p1sb.tailnet.ts.net/room/oab-coord"
+        );
+        let url = build_fetch_url(&cfg, 42, Some(3), 50);
         assert_eq!(
             url,
             "https://p1sb.tailnet.ts.net/chat/oab-coord/fetch?after=42&limit=50&wait=25&epoch=3&from=tt%20muse&mention=pahud"
@@ -1088,24 +1236,21 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // No leftover temp files.
         let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["oabsb-room.state.json"]);
 
-        // Unsupported version rejected.
         fs::write(&path, r#"{"version":99,"epoch":1,"cursor":1}"#).unwrap();
         assert!(BridgeState::load(&path).is_err());
 
-        // Oversized file rejected.
         fs::write(&path, "x".repeat(MAX_STATE_BYTES as usize + 1)).unwrap();
         assert!(BridgeState::load(&path).is_err());
     }
 
     #[tokio::test]
-    async fn run_once_start_at_latest_skips_backlog_then_delivers_new_messages() {
+    async fn run_once_start_at_latest_snapshots_meta_and_delivers_live_mention() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("bridge.state.json");
         let cfg = sample_cfg();
@@ -1113,56 +1258,43 @@ mod tests {
 
         let mut state = BridgeState::default();
         let mut source = FakeSource {
-            pages: VecDeque::from([
-                Ok(FetchPage {
-                    messages: vec![
-                        RoomMessage {
-                            id: 1,
-                            from: "old1".into(),
-                            ts: "".into(),
-                        },
-                        RoomMessage {
-                            id: 2,
-                            from: "old2".into(),
-                            ts: "".into(),
-                        },
-                    ],
-                    latest: Some(10),
-                    epoch: Some(1),
-                    reset: false,
-                    cursor: Some(2),
-                }),
-                Ok(FetchPage {
-                    messages: vec![RoomMessage {
-                        id: 11,
-                        from: "alice".into(),
-                        ts: "".into(),
-                    }],
-                    latest: Some(11),
-                    epoch: Some(1),
-                    reset: false,
-                    cursor: Some(11),
-                }),
-            ]),
-            calls: vec![],
+            metas: VecDeque::from([Ok(RoomMeta {
+                latest: 0,
+                epoch: 1,
+            })]),
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 1,
+                    from: "alice".into(),
+                    ts: "".into(),
+                }],
+                latest: Some(1),
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(1),
+            })]),
+            meta_calls: 0,
+            fetch_calls: vec![],
+            max_page_limit: None,
         };
         let mut sender = FakeSender {
             results: VecDeque::from([Ok(77)]),
             sent: vec![],
         };
 
-        // Fresh state with --start-at latest skips backlog and persists latest=10.
+        // Round 1: instant GET /room/<room> snapshot (no /fetch long-poll wait).
         let out = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
             .await
             .unwrap();
         assert!(out.bootstrapped_latest);
-        assert_eq!(out.sent, 0);
+        assert_eq!(source.meta_calls, 1);
+        assert!(source.fetch_calls.is_empty());
         assert!(sender.sent.is_empty());
         assert_eq!(state.epoch, Some(1));
-        assert_eq!(state.cursor, 10);
+        assert_eq!(state.cursor, 0);
         assert_eq!(BridgeState::load(&path).unwrap(), state);
 
-        // Next poll receives id=11 and delivers it with room/epoch-scoped session id.
+        // Round 2: live mention arriving right after snapshot is delivered (not swallowed).
         let out2 = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
             .await
             .unwrap();
@@ -1170,10 +1302,102 @@ mod tests {
         assert_eq!(sender.sent.len(), 1);
         assert_eq!(
             sender.sent[0].session.as_deref(),
-            Some("room/oab-coord/e1#11")
+            Some("room/oab-coord/e1#1")
         );
-        assert_eq!(source.calls, vec![(0, None), (10, Some(1))]);
-        assert_eq!(state.cursor, 11);
+        assert_eq!(source.fetch_calls, vec![(0, Some(1), 100)]);
+        assert_eq!(state.cursor, 1);
+    }
+
+    #[tokio::test]
+    async fn run_once_dry_run_bootstrap_keeps_memory_snapshot_and_prints_next_round() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let mut cfg = sample_cfg();
+        cfg.dry_run = true;
+
+        let mut state = BridgeState::default();
+        let mut source = FakeSource {
+            metas: VecDeque::from([Ok(RoomMeta {
+                latest: 10,
+                epoch: 2,
+            })]),
+            pages: VecDeque::from([Ok(FetchPage {
+                messages: vec![RoomMessage {
+                    id: 11,
+                    from: "alice".into(),
+                    ts: "".into(),
+                }],
+                latest: Some(11),
+                epoch: Some(2),
+                reset: false,
+                cursor: Some(11),
+            })]),
+            meta_calls: 0,
+            fetch_calls: vec![],
+            max_page_limit: None,
+        };
+        let mut sender = FakeSender {
+            results: VecDeque::new(),
+            sent: vec![],
+        };
+
+        let out = run_once(&cfg, &mut state, &path, true, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert!(out.bootstrapped_latest);
+        assert!(!path.exists());
+        assert_eq!(state.epoch, Some(2));
+        assert_eq!(state.cursor, 10);
+
+        let out2 = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert_eq!(out2.dry_run_printed, 1);
+        assert_eq!(out2.sent, 0);
+        assert!(sender.sent.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn run_once_adaptively_halves_limit_on_oversized_response() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bridge.state.json");
+        let cfg = sample_cfg(); // limit = 100
+        let mut state = BridgeState {
+            version: STATE_VERSION,
+            epoch: Some(1),
+            cursor: 0,
+        };
+
+        // Simulate 32 x 64 KiB messages exceeding 2 MiB: any limit > 31 fails ResponseTooLarge.
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![RoomMessage {
+                id: 1,
+                from: "alice".into(),
+                ts: "".into(),
+            }],
+            latest: Some(32),
+            epoch: Some(1),
+            reset: false,
+            cursor: Some(25),
+        })]);
+        source.max_page_limit = Some(31);
+
+        let mut sender = FakeSender {
+            results: VecDeque::from([Ok(1)]),
+            sent: vec![],
+        };
+
+        let out = run_once(&cfg, &mut state, &path, false, &mut source, &mut sender)
+            .await
+            .unwrap();
+        assert_eq!(out.sent, 1);
+        assert_eq!(
+            source.fetch_calls,
+            vec![(0, Some(1), 100), (0, Some(1), 50), (0, Some(1), 25)]
+        );
+        assert_eq!(state.cursor, 25);
+        assert_eq!(BridgeState::load(&path).unwrap().cursor, 25);
     }
 
     #[tokio::test]
@@ -1184,27 +1408,24 @@ mod tests {
         cfg.start_at = StartAt::Beginning;
 
         let mut state = BridgeState::default();
-        let mut source = FakeSource {
-            pages: VecDeque::from([Ok(FetchPage {
-                messages: vec![
-                    RoomMessage {
-                        id: 1,
-                        from: "old1".into(),
-                        ts: "".into(),
-                    },
-                    RoomMessage {
-                        id: 2,
-                        from: "old2".into(),
-                        ts: "".into(),
-                    },
-                ],
-                latest: Some(2),
-                epoch: Some(1),
-                reset: false,
-                cursor: Some(2),
-            })]),
-            calls: vec![],
-        };
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![
+                RoomMessage {
+                    id: 1,
+                    from: "old1".into(),
+                    ts: "".into(),
+                },
+                RoomMessage {
+                    id: 2,
+                    from: "old2".into(),
+                    ts: "".into(),
+                },
+            ],
+            latest: Some(2),
+            epoch: Some(1),
+            reset: false,
+            cursor: Some(2),
+        })]);
         let mut sender = FakeSender {
             results: VecDeque::from([Ok(1), Ok(2)]),
             sent: vec![],
@@ -1242,25 +1463,22 @@ mod tests {
             from: "ttmuse".into(),
             ts: "2026-12-22T00:00:00Z".into(),
         };
-        let mut source = FakeSource {
-            pages: VecDeque::from([
-                Ok(FetchPage {
-                    messages: vec![msg.clone()],
-                    latest: Some(15),
-                    epoch: Some(1),
-                    reset: false,
-                    cursor: Some(15),
-                }),
-                Ok(FetchPage {
-                    messages: vec![msg],
-                    latest: Some(15),
-                    epoch: Some(1),
-                    reset: false,
-                    cursor: Some(15),
-                }),
-            ]),
-            calls: vec![],
-        };
+        let mut source = FakeSource::with_pages([
+            Ok(FetchPage {
+                messages: vec![msg.clone()],
+                latest: Some(15),
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(15),
+            }),
+            Ok(FetchPage {
+                messages: vec![msg],
+                latest: Some(15),
+                epoch: Some(1),
+                reset: false,
+                cursor: Some(15),
+            }),
+        ]);
         let mut sender = FakeSender {
             results: VecDeque::from([Err("nearpushd down".into()), Ok(42)]),
             sent: vec![],
@@ -1277,7 +1495,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.sent, 1);
-        assert_eq!(source.calls, vec![(10, Some(1)), (10, Some(1))]);
+        assert_eq!(
+            source.fetch_calls,
+            vec![(10, Some(1), 100), (10, Some(1), 100)]
+        );
         assert_eq!(sender.sent.len(), 2);
         assert_eq!(state.cursor, 15);
         assert_eq!(BridgeState::load(&path).unwrap().cursor, 15);
@@ -1294,27 +1515,24 @@ mod tests {
             cursor: 5,
         };
 
-        let mut source = FakeSource {
-            pages: VecDeque::from([Ok(FetchPage {
-                messages: vec![
-                    RoomMessage {
-                        id: 12,
-                        from: "b".into(),
-                        ts: "".into(),
-                    },
-                    RoomMessage {
-                        id: 10,
-                        from: "a".into(),
-                        ts: "".into(),
-                    },
-                ],
-                latest: Some(12),
-                epoch: Some(1),
-                reset: false,
-                cursor: Some(12),
-            })]),
-            calls: vec![],
-        };
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![
+                RoomMessage {
+                    id: 12,
+                    from: "b".into(),
+                    ts: "".into(),
+                },
+                RoomMessage {
+                    id: 10,
+                    from: "a".into(),
+                    ts: "".into(),
+                },
+            ],
+            latest: Some(12),
+            epoch: Some(1),
+            reset: false,
+            cursor: Some(12),
+        })]);
         let mut sender = FakeSender {
             results: VecDeque::from([Err("transient".into())]),
             sent: vec![],
@@ -1344,20 +1562,17 @@ mod tests {
             cursor: 50,
         };
 
-        let mut source = FakeSource {
-            pages: VecDeque::from([Ok(FetchPage {
-                messages: vec![RoomMessage {
-                    id: 1,
-                    from: "alice".into(),
-                    ts: "".into(),
-                }],
-                latest: Some(1),
-                epoch: Some(2),
-                reset: false,
-                cursor: Some(1),
-            })]),
-            calls: vec![],
-        };
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![RoomMessage {
+                id: 1,
+                from: "alice".into(),
+                ts: "".into(),
+            }],
+            latest: Some(1),
+            epoch: Some(2),
+            reset: false,
+            cursor: Some(1),
+        })]);
         let mut sender = FakeSender {
             results: VecDeque::from([Ok(100)]),
             sent: vec![],
@@ -1391,20 +1606,17 @@ mod tests {
             epoch: Some(1),
             cursor: 10,
         };
-        let mut source = FakeSource {
-            pages: VecDeque::from([Ok(FetchPage {
-                messages: vec![RoomMessage {
-                    id: 11,
-                    from: "alice".into(),
-                    ts: "".into(),
-                }],
-                latest: Some(11),
-                epoch: None,
-                reset: false,
-                cursor: Some(11),
-            })]),
-            calls: vec![],
-        };
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![RoomMessage {
+                id: 11,
+                from: "alice".into(),
+                ts: "".into(),
+            }],
+            latest: Some(11),
+            epoch: None,
+            reset: false,
+            cursor: Some(11),
+        })]);
         let mut sender = FakeSender {
             results: VecDeque::new(),
             sent: vec![],
@@ -1430,20 +1642,17 @@ mod tests {
             epoch: Some(1),
             cursor: 10,
         };
-        let mut source = FakeSource {
-            pages: VecDeque::from([Ok(FetchPage {
-                messages: vec![RoomMessage {
-                    id: 11,
-                    from: "alice".into(),
-                    ts: "".into(),
-                }],
-                latest: Some(11),
-                epoch: Some(1),
-                reset: false,
-                cursor: Some(11),
-            })]),
-            calls: vec![],
-        };
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![RoomMessage {
+                id: 11,
+                from: "alice".into(),
+                ts: "".into(),
+            }],
+            latest: Some(11),
+            epoch: Some(1),
+            reset: false,
+            cursor: Some(11),
+        })]);
         let mut sender = FakeSender {
             results: VecDeque::from([Ok(1)]),
             sent: vec![],
@@ -1468,20 +1677,17 @@ mod tests {
             epoch: Some(1),
             cursor: 10,
         };
-        let mut source = FakeSource {
-            pages: VecDeque::from([Ok(FetchPage {
-                messages: vec![RoomMessage {
-                    id: 11,
-                    from: "alice".into(),
-                    ts: "".into(),
-                }],
-                latest: Some(20),
-                epoch: Some(1),
-                reset: false,
-                cursor: Some(20),
-            })]),
-            calls: vec![],
-        };
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![RoomMessage {
+                id: 11,
+                from: "alice".into(),
+                ts: "".into(),
+            }],
+            latest: Some(20),
+            epoch: Some(1),
+            reset: false,
+            cursor: Some(20),
+        })]);
         let mut sender = FakeSender {
             results: VecDeque::new(),
             sent: vec![],
@@ -1508,20 +1714,17 @@ mod tests {
             epoch: Some(1),
             cursor: 10,
         };
-        let mut source = FakeSource {
-            pages: VecDeque::from([Ok(FetchPage {
-                messages: vec![RoomMessage {
-                    id: 11,
-                    from: "alice".into(),
-                    ts: "".into(),
-                }],
-                latest: Some(11),
-                epoch: Some(1),
-                reset: false,
-                cursor: Some(11),
-            })]),
-            calls: vec![],
-        };
+        let mut source = FakeSource::with_pages([Ok(FetchPage {
+            messages: vec![RoomMessage {
+                id: 11,
+                from: "alice".into(),
+                ts: "".into(),
+            }],
+            latest: Some(11),
+            epoch: Some(1),
+            reset: false,
+            cursor: Some(11),
+        })]);
         let mut sender = FakeSender {
             results: VecDeque::new(),
             sent: vec![],
@@ -1535,6 +1738,7 @@ mod tests {
         assert_eq!(state.cursor, 10);
 
         assert!(parse_fetch_page("{not valid json").is_err());
+        assert!(parse_room_meta("{not valid json").is_err());
         assert_eq!(state.cursor, 10);
     }
 }
